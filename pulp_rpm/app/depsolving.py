@@ -766,6 +766,56 @@ class Solver:
                         warnings.append(str(info))
         return warnings
 
+    def _install_jobs(self, solvables):
+        """Build the install jobs for the selected solvables."""
+        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
+        install_jobs = []
+        solvables_to_copy = set(solvables)
+
+        while solvables_to_copy:
+            solvable = solvables_to_copy.pop()
+            if solvable.name.startswith("module:"):
+                module_dep = self._pool.rel2id(
+                    self._pool.str2id(solvable.name),
+                    self._pool.str2id(solvable.arch),
+                    solv.REL_ARCH,
+                )
+                module_artifacts = self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep)
+                install_jobs.append(self._pool.Job(flags, solvable.id))
+                for artifact in module_artifacts:
+                    install_jobs.append(self._pool.Job(flags, artifact.id))
+            else:
+                install_jobs.append(self._pool.Job(flags, solvable.id))
+
+        return install_jobs
+
+    def _solve(self, jobs, focus_installed):
+        """Run libsolv and return the solver and its problems."""
+        solver = self._pool.Solver()
+        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
+        if not focus_installed:
+            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
+        return solver, solver.solve(jobs)
+
+    def _result(self, solver, raw_problems, passthrough):
+        """Log solver problems, dump debug data, and map the transaction back to units."""
+        dependency_warnings = self._build_warnings(raw_problems)
+        if dependency_warnings:
+            logger.warning(
+                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
+                    ", ".join(dependency_warnings)
+                )
+            )
+
+        transaction = solver.transaction()
+        if settings.SOLVER_DEBUG_LOGS:
+            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
+        solved_units = self.mapping.get_units_from_solvables(set(transaction.newsolvables()))
+        for repo_name, pks in passthrough.items():
+            solved_units.setdefault(repo_name, set()).update(pks)
+
+        return solved_units
+
     def resolve_dependencies(self, unit_repo_map, focus_installed=True):
         """Resolve the total set of packages needed for the packages passed in, as DNF would.
 
@@ -807,69 +857,9 @@ class Solver:
                     solvables.append(self.mapping.get_solvable(unit.pk, repo))
                 passthrough[repo].add(unit.pk)
 
-        flags = solv.Job.SOLVER_INSTALL | solv.Job.SOLVER_SOLVABLE
-
-        solvables_to_copy = set(solvables)
-        result_solvables = set()
-        install_jobs = []
-
-        while solvables_to_copy:
-            # Take one solvable
-            solvable = solvables_to_copy.pop()
-
-            if solvable.name.startswith("module:"):
-                # If the solvable being installed is a module, try to install it and all of its
-                # modular artifact dependencies
-                module_dep = self._pool.rel2id(
-                    self._pool.str2id(solvable.name),
-                    self._pool.str2id(solvable.arch),
-                    solv.REL_ARCH,
-                )
-                module_artifacts = self._pool.whatcontainsdep(solv.SOLVABLE_REQUIRES, module_dep)
-
-                module_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(module_install_job)
-
-                for artifact in module_artifacts:
-                    artifact_install_job = self._pool.Job(flags, artifact.id)
-                    install_jobs.append(artifact_install_job)
-            else:
-                # If the unit being copied is not a module, just install it alone
-                unit_install_job = self._pool.Job(flags, solvable.id)
-                install_jobs.append(unit_install_job)
-
-        # Take a list of jobs, get a solution, return the set of solvables that needed to
-        # be installed.
-        solver = self._pool.Solver()
-        solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_INSTALLED, int(focus_installed))
-        # When not focusing on installed packages, also prefer the best (latest) version
-        # so that transitive dependencies are resolved to their newest available version.
-        if not focus_installed:
-            solver.set_flag(solv.Solver.SOLVER_FLAG_FOCUS_BEST, 1)
-
-        raw_problems = solver.solve(install_jobs)
-        # The solver is simply ignoring the problems encountered and proceeds associating
-        # any new solvables/units. This might be reported back to the user one day over
-        # the REST API. For now, log only "real" dependency issues (typically some variant
-        # of "can't find the package"
-        dependency_warnings = self._build_warnings(raw_problems)
-        if dependency_warnings:
-            logger.warning(
-                "Encountered problems solving dependencies, copy may be incomplete: {}".format(
-                    ", ".join(dependency_warnings)
-                )
-            )
-
-        transaction = solver.transaction()
-        if settings.SOLVER_DEBUG_LOGS:
-            write_solver_debug_data(solver, raw_problems, self.mapping, full=False)
-        result_solvables.update(set(transaction.newsolvables()))
-
-        solved_units = self.mapping.get_units_from_solvables(result_solvables)
-        for k in unit_repo_map.keys():
-            solved_units[k] |= passthrough[k]
-
-        return solved_units
+        install_jobs = self._install_jobs(solvables)
+        solver, raw_problems = self._solve(install_jobs, focus_installed)
+        return self._result(solver, raw_problems, passthrough)
 
 
 # Descriptions copied from the libsolv documentation
