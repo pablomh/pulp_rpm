@@ -102,6 +102,7 @@ class Closure:
         self.seeded = set()
         self.scanned_paths = collections.defaultdict(set)
         self.jobs = collections.defaultdict(set)
+        self.module_rows = {}
 
     def _admit(self, repo_name, rows, candidate=True, file_paths=None):
         dependencies = sum(len(row["requires"] or ()) + len(row["provides"] or ()) for row in rows)
@@ -124,9 +125,13 @@ class Closure:
 
     def seed_modules(self):
         for source_name, source in self.source_versions.items():
-            self.pool.add(source_name, self.facts[source.pk].modules(), kind="modules")
+            rows = self.facts[source.pk].modules()
+            self.module_rows[source.pk] = rows
+            self.pool.add(source_name, rows, kind="modules")
         for dest in self.dest_versions:
-            self.pool.add(COMBINED_TARGET_REPO_NAME, self.facts[dest.pk].modules(), kind="modules")
+            rows = self.facts[dest.pk].modules()
+            self.module_rows[dest.pk] = rows
+            self.pool.add(COMBINED_TARGET_REPO_NAME, rows, kind="modules")
         self.pool.solver._pool.createwhatprovides()
         for source_name, source in self.source_versions.items():
             self.pool.add(source_name, self.facts[source.pk].module_defaults(), kind="defaults")
@@ -135,17 +140,35 @@ class Closure:
                 COMBINED_TARGET_REPO_NAME, self.facts[dest.pk].module_defaults(), kind="defaults"
             )
 
+    def _selected_artifacts(self, selected_modules):
+        artifacts = set()
+        pks = set().union(*selected_modules.values())
+        for rows in self.module_rows.values():
+            for row in rows:
+                if row["pk"] in pks:
+                    artifacts.update(row.get("artifacts") or ())
+        return artifacts
+
     def seed_selection(self, selected_packages, selected_modules):
-        if any(selected_modules.values()):
-            raise Fallback("module selection is resolved in full")
         for source_name, pks in selected_packages.items():
             self.jobs[source_name].update(pks)
+        for source_name, pks in selected_modules.items():
+            self.jobs[source_name].update(pks)
+            artifacts = self._selected_artifacts({source_name: pks})
+            self._admit(
+                source_name,
+                self.facts[self.source_versions[source_name].pk].packages_for_artifacts(artifacts),
+            )
         for source_name, pks in selected_packages.items():
             selected = Content.objects.filter(safe_in("pk", pks), pulp_type=Package.get_pulp_type())
             rows = list(
                 Package.objects.filter(pk__in=selected.values("pk")).values(*LAZY_RPM_FIELDS)
             )
             self._admit(source_name, rows)
+        installed_artifacts = self._selected_artifacts(selected_modules)
+        for dest in self.dest_versions:
+            rows = self.facts[dest.pk].packages_for_artifacts(installed_artifacts)
+            self._admit(COMBINED_TARGET_REPO_NAME, rows, candidate=False)
 
     def _scan_paths(self, version, facts, paths, repo_name, candidate):
         new_paths = [path for path in paths if path not in self.scanned_paths[version.pk]]
@@ -294,7 +317,7 @@ def _resolve_lazily(entries, focus_installed=True, budget=None):
             solved = pool.solver._result(solver, problems, passthrough)
             logger.info(
                 "Lazy dependency solving: %d pool rows, %d resolved units",
-                sum(len(bucket) for bucket in pool._rows.values()),
+                sum(len(bucket[k]) for bucket in pool._rows.values() for k in bucket),
                 sum(len(units) for units in solved.values()),
             )
             return solved

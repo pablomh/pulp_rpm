@@ -265,7 +265,7 @@ def rpm_dependency_conversion(solvable, unit, attr_name, dependency_key=None):
     solvable.add_deparray(keyname, dep)
 
 
-def module_to_solvable(solv_repo, unit):
+def module_to_solvable(solv_repo, unit, nevra_index=None, create_index=True):
     """Convert a Pulp Module in dict representation to a libsolv solvable.
 
     Args:
@@ -316,21 +316,28 @@ def module_to_solvable(solv_repo, unit):
         dep_ns_v = dep_n.Rel(solv.REL_EQ, pool.Dep(str(version)))
         solvable.add_deparray(solv.SOLVABLE_PROVIDES, dep_ns_v)
 
-    def module_artifacts_conversion(pool, module_solvable, name, evr, arch):
+    def module_artifacts_conversion(pool, module_solvable, name, evr, arch, key=None):
         # propagate Req: module:$n:$s:$v:$c . $a to the modular RPM i.e
         # make the rpm require this module
-        name_id = pool.str2id(name)
-        evr_id = pool.str2id(evr)
-        arch_id = pool.str2id(arch)
+        targets = None
+        if nevra_index is not None and key is not None:
+            targets = nevra_index.get(key, ())
+        if targets is None:
+            name_id = pool.str2id(name)
+            evr_id = pool.str2id(evr)
+            arch_id = pool.str2id(arch)
 
-        # $n.$a = $evr
-        rel = pool.rel2id(name_id, arch_id, solv.REL_ARCH)
-        rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
-        selection = pool.matchdepid(
-            rel, solv.SOLVABLE_NAME | solv.SOLVABLE_ARCH | solv.SOLVABLE_EVR, solv.SOLVABLE_PROVIDES
-        )
+            # $n.$a = $evr
+            rel = pool.rel2id(name_id, arch_id, solv.REL_ARCH)
+            rel = pool.rel2id(rel, evr_id, solv.REL_EQ)
+            selection = pool.matchdepid(
+                rel,
+                solv.SOLVABLE_NAME | solv.SOLVABLE_ARCH | solv.SOLVABLE_EVR,
+                solv.SOLVABLE_PROVIDES,
+            )
+            targets = selection.solvables()
 
-        for rpm_solvable in selection.solvables():
+        for rpm_solvable in targets:
             # Make the artifact require this module
             rpm_solvable.add_deparray(solv.SOLVABLE_REQUIRES, module_solvable.nsvca_rel)
             # Provide: modular-package()
@@ -357,11 +364,21 @@ def module_to_solvable(solv_repo, unit):
         artifact_release = nevra_tuple[3]
         artifact_arch = nevra_tuple[4] if nevra_tuple[4] else "noarch"
         artifact_evr = libsolv_formatted_evr(artifact_epoch, artifact_version, artifact_release)
+        key = (
+            artifact_name,
+            int(artifact_epoch or 0),
+            artifact_version,
+            artifact_release,
+            artifact_arch,
+        )
 
-        module_artifacts_conversion(pool, solvable, artifact_name, artifact_evr, artifact_arch)
+        module_artifacts_conversion(
+            pool, solvable, artifact_name, artifact_evr, artifact_arch, key=key
+        )
 
     module_dependencies_conversion(pool, solvable, unit.get("dependencies", []))
-    pool.createwhatprovides()  # TODO: It would be great to do this less often
+    if create_index:
+        pool.createwhatprovides()  # TODO: It would be great to do this less often
 
     return solvable
 

@@ -19,6 +19,7 @@ from pulp_rpm.app.depsolving import (
     Solver,
     module_defaults_unit_to_solvable,
     module_to_solvable,
+    parse_nevra,
     rpm_to_solvable,
 )
 from pulp_rpm.app.models import Modulemd, ModulemdDefaults, Package
@@ -90,6 +91,10 @@ def _version_counts(repo_version):
         rows.get(Modulemd.get_pulp_type(), 0),
         rows.get(ModulemdDefaults.get_pulp_type(), 0),
     )
+
+
+def _nevra_key(name, epoch, version, release, arch):
+    return (name, int(epoch or 0), version, release, arch or "noarch")
 
 
 def _evr_matches(epoch, version, release, spec):
@@ -365,6 +370,12 @@ class VersionFacts:
         deduplicated = {row["pk"]: row for row in rows}
         return list(deduplicated.values()), matched_paths
 
+    def units_named(self, names):
+        names = list(dict.fromkeys(names))
+        if not names or not self.package_count:
+            return []
+        return self._matched_rows("name = ANY(%s)", [names], self.budget)
+
     def modules(self):
         if not self.module_count:
             return []
@@ -383,11 +394,25 @@ class VersionFacts:
             ).values(*MODULE_DEFAULTS_FIELDS)
         )
 
-    def units_named(self, names):
-        names = list(dict.fromkeys(names))
-        if not names or not self.package_count:
+    def packages_for_artifacts(self, artifacts):
+        if not artifacts or not self.package_count:
             return []
-        return self._matched_rows("name = ANY(%s)", [names], self.budget)
+        names = set()
+        wanted = set()
+        for artifact in artifacts:
+            try:
+                name, epoch, version, release, arch = parse_nevra(artifact)
+            except ValueError:
+                raise Fallback("unparseable module artifact {}".format(artifact))
+            names.add(name)
+            wanted.add(_nevra_key(name, epoch, version, release, arch))
+        rows = self._matched_rows("name = ANY(%s)", [sorted(names)], self.budget)
+        return [
+            row
+            for row in rows
+            if _nevra_key(row["name"], row["epoch"], row["version"], row["release"], row["arch"])
+            in wanted
+        ]
 
 
 class LazyPool:
@@ -413,7 +438,12 @@ class LazyPool:
     def _build(self):
         if not self._dirty:
             return
-        self.solver, self._repodata = Solver(), {}
+        self.solver, self._repodata, self._nevra_index, self._module_artifacts = (
+            Solver(),
+            {},
+            {},
+            {},
+        )
         for repo_name in self.repo_names:
             self._ensure_repo(repo_name)
         for repo_name in self.repo_names:
@@ -424,14 +454,27 @@ class LazyPool:
             )
             for row in packages:
                 solvable = rpm_to_solvable(repo, row)
+                self._nevra_index.setdefault(
+                    _nevra_key(
+                        row["name"], row["epoch"], row["version"], row["release"], row["arch"]
+                    ),
+                    [],
+                ).append(solvable)
                 self.solver.mapping.register(row["pk"], solvable, repo_name)
             for row in sorted(bucket["modules"].values(), key=lambda row: row["pk"]):
-                solvable = module_to_solvable(repo, row)
+                solvable = module_to_solvable(
+                    repo, row, nevra_index=self._nevra_index, create_index=False
+                )
+                self._remember_module_artifacts(row, solvable)
                 self.solver.mapping.register(row["pk"], solvable, repo_name)
             self.solver._create_whatprovides()
             for row in sorted(bucket["defaults"].values(), key=lambda row: row["pk"]):
                 solvable = module_defaults_unit_to_solvable(repo, row)
                 self.solver.mapping.register(row["pk"], solvable, repo_name)
+            for row in packages:
+                self._attach_module_requires(
+                    self.solver.mapping.get_solvable(row["pk"], repo_name), row
+                )
             for pk, paths in self._files[repo_name].items():
                 solvable = self.solver.mapping.get_solvable(pk, repo_name)
                 if solvable is None:
@@ -467,3 +510,28 @@ class LazyPool:
                     solvables.append(solvable)
         self.solver.finalize()
         return self.solver._solve(self.solver._install_jobs(solvables), focus_installed)
+
+    def _remember_module_artifacts(self, data, solvable):
+        module_rel = self.solver._pool.rel2id(
+            self.solver._pool.str2id(solvable.name),
+            self.solver._pool.str2id(solvable.arch),
+            solv.REL_ARCH,
+        )
+        for artifact in data.get("artifacts", ()):
+            try:
+                name, epoch, version, release, arch = parse_nevra(artifact)
+            except ValueError:
+                raise Fallback("unparseable module artifact {}".format(artifact))
+            key = _nevra_key(name, epoch, version, release, arch)
+            self._module_artifacts.setdefault(key, []).append(module_rel)
+
+    def _attach_module_requires(self, solvable, row):
+        matches = self._module_artifacts.get(
+            _nevra_key(row["name"], row["epoch"], row["version"], row["release"], row["arch"])
+        )
+        if not matches:
+            return
+        modular = self.solver._pool.Dep("modular-package()")
+        for module_rel in matches:
+            solvable.add_deparray(solv.SOLVABLE_REQUIRES, module_rel)
+            solvable.add_deparray(solv.SOLVABLE_PROVIDES, modular)

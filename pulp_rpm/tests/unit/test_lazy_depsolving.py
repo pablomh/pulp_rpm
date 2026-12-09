@@ -27,7 +27,7 @@ from pulp_rpm.app.lazy_facts import (
     _requirements,
     _version_counts,
 )
-from pulp_rpm.app.models import RpmRepository
+from pulp_rpm.app.models import Package, RpmRepository
 from pulp_rpm.app.tasks.copy import copy_content
 from pulp_rpm.tests.unit.utils.content_factory import RepoContentFactory
 
@@ -839,6 +839,26 @@ def test_lazy_pool_skips_filelists_for_unknown_solvables():
 
 
 @pytest.mark.django_db
+def test_packages_for_artifacts_falls_back_on_an_unparseable_artifact():
+    with RepoContentFactory(repo_name="bad-artifact-source") as repo:
+        repo.add_packages(["pkg"])
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+
+    with pytest.raises(Fallback, match="unparseable module artifact"):
+        facts.packages_for_artifacts(["not-a-nevra"])
+
+
+def test_pool_artifact_index_falls_back_on_an_unparseable_artifact():
+    pool = LazyPool(["source: version=1"])
+    solvable = mock.Mock()
+    solvable.name = "module:mod:stream:1:ctx"
+    solvable.arch = "noarch"
+
+    with pytest.raises(Fallback, match="unparseable module artifact"):
+        pool._remember_module_artifacts({"artifacts": ["not-a-nevra"]}, solvable)
+
+
+@pytest.mark.django_db
 def test_range_requirement_keeps_looking_up_every_build():
     with RepoContentFactory(repo_name="range-build-source") as repo:
         root = repo.add_packages(
@@ -1184,4 +1204,199 @@ def test_lazy_matches_full_for_modular_versions():
     dest_version = _new_dest_repo()
 
     lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_module_selection_installs_its_artifacts():
+    with RepoContentFactory(repo_name="module-artifact-source") as repo:
+        package_pk = repo.add_packages(["artifact-pkg"])[0]
+        _, module_pks = repo.add_modulemds(
+            ["artifact-mod"],
+            metadata={"artifact-mod": {"artifacts": ["artifact-pkg-1.0-1.noarch"]}},
+        )
+        _fill(repo, "module-artifact")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [module_pks[0]])
+    assert lazy == full
+    assert {package_pk, module_pks[0]} <= lazy
+
+
+@pytest.mark.django_db
+def test_lazy_module_dependency_installs_the_other_module():
+    with RepoContentFactory(repo_name="module-dep-source") as repo:
+        _, module_pks = repo.add_modulemds(
+            ["module-a", "module-b"],
+            metadata={"module-a": {"dependencies": [{"requires": {"module-b": ["stream0"]}}]}},
+        )
+        _fill(repo, "module-dep")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [module_pks[0]])
+    assert lazy == full
+    assert set(module_pks) <= lazy
+
+
+@pytest.mark.django_db
+def test_lazy_links_a_modular_package_pulled_as_a_provider():
+    with RepoContentFactory(repo_name="modular-provider-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["artifact-pkg", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(["artifact-pkg"])
+        _, module_pks = repo.add_modulemds(
+            ["provider-mod"],
+            metadata={"provider-mod": {"artifacts": ["artifact-pkg-1.0-1.noarch"]}},
+        )
+        _fill(repo, "modular-provider")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+    assert module_pks[0] in lazy
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_a_modular_package_in_a_module_destination():
+    with RepoContentFactory(repo_name="modular-conflict-source") as repo:
+        artifact = repo.add_packages(
+            ["artifact"], metadata={"artifact": {"version": "1.0", "release": "1"}}
+        )[0]
+        Package.objects.filter(pk=artifact).update(is_modular=True)
+        repo.add_modulemds(
+            ["mod"],
+            metadata={
+                "mod": {
+                    "stream": "stream0",
+                    "context": "c0",
+                    "artifacts": ["artifact-1.0-1.noarch"],
+                }
+            },
+        )
+    source_version = repo.version
+    with RepoContentFactory(repo_name="modular-conflict-dest") as dest_repo:
+        dest_repo.add_packages(
+            ["artifact"], metadata={"artifact": {"version": "0.5", "release": "1"}}
+        )
+        dest_repo.add_modulemds(
+            ["mod"],
+            metadata={
+                "mod": {
+                    "stream": "stream0",
+                    "context": "c0",
+                    "artifacts": ["artifact-1.0-1.noarch"],
+                }
+            },
+        )
+    lazy, full = _compare(source_version, dest_repo.version, [artifact])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_with_multiple_module_versions():
+    with RepoContentFactory(repo_name="modular-multi-source") as repo:
+        artifacts = repo.add_packages(
+            ["artifact0", "artifact1"],
+            metadata={
+                "artifact0": {"version": "1.0", "release": "1"},
+                "artifact1": {"version": "2.0", "release": "1"},
+            },
+        )
+        Package.objects.filter(pk__in=artifacts).update(is_modular=True)
+        repo.add_modulemds(
+            ["mod"],
+            metadata={
+                "mod": {
+                    "stream": "stream0",
+                    "version": "1",
+                    "context": "c0",
+                    "artifacts": ["artifact0-1.0-1.noarch"],
+                }
+            },
+        )
+        repo.add_modulemds(
+            ["mod"],
+            metadata={
+                "mod": {
+                    "stream": "stream1",
+                    "version": "2",
+                    "context": "c1",
+                    "artifacts": ["artifact1-2.0-1.noarch"],
+                }
+            },
+        )
+    source_version = repo.version
+    with RepoContentFactory(repo_name="modular-multi-dest") as dest_repo:
+        dest_repo.add_modulemds(
+            ["mod"],
+            metadata={
+                "mod": {
+                    "stream": "stream0",
+                    "version": "1",
+                    "context": "c0",
+                    "artifacts": ["artifact0-1.0-1.noarch"],
+                }
+            },
+        )
+    lazy, full = _compare(source_version, dest_repo.version, artifacts)
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_when_source_and_destination_share_a_module():
+    with RepoContentFactory(repo_name="shared-module-source") as repo:
+        artifact = repo.add_packages(["shared-artifact"])[0]
+        _, module_pks = repo.add_modulemds(
+            ["shared-mod"],
+            metadata={"shared-mod": {"artifacts": ["shared-artifact-1.0-1.noarch"]}},
+        )
+    source_version = repo.version
+    dest_repo = RpmRepository.objects.create(name="shared-module-dest")
+    with dest_repo.new_version() as version:
+        version.add_content(Content.objects.filter(pk__in=[module_pks[0]]))
+    dest_version = dest_repo.latest_version()
+
+    lazy, full = _compare(source_version, dest_version, [module_pks[0]])
+    assert lazy == full == {module_pks[0], artifact}
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_modules_installed_in_the_destination():
+    with RepoContentFactory(repo_name="dest-module-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["dest-cap", "", "", "", ""]]}}
+        )[0]
+        _fill(repo, "dest-module")
+    source_version = repo.version
+
+    with RepoContentFactory(repo_name="dest-module-dest") as dest_repo:
+        dest_repo.add_packages(
+            ["dest-artifact"],
+            metadata={"dest-artifact": {"provides": [["dest-cap", "EQ", "0", "1.0", "1"]]}},
+        )
+        dest_repo.add_modulemds(
+            ["dest-mod"],
+            metadata={"dest-mod": {"artifacts": ["dest-artifact-1.0-1.noarch"]}},
+        )
+        _fill(dest_repo, "dest-module-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_with_module_defaults():
+    with RepoContentFactory(repo_name="module-defaults-source") as repo:
+        _, module_pks = repo.add_modulemds(["default-mod"])
+        default_pk = repo.add_modulemd_defaults("default-mod", "stream0")
+        _fill(repo, "module-defaults")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [module_pks[0], default_pk])
     assert lazy == full
