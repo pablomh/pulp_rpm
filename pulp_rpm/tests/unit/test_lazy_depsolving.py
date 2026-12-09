@@ -27,6 +27,7 @@ from pulp_rpm.app.lazy_facts import (
     _version_counts,
 )
 from pulp_rpm.app.models import RpmRepository
+from pulp_rpm.app.tasks.copy import copy_content
 from pulp_rpm.tests.unit.utils.content_factory import RepoContentFactory
 
 
@@ -697,6 +698,41 @@ def test_promote_falls_back_on_an_unparseable_dependency():
 
     with pytest.raises(Fallback, match="unparseable dependency"):
         closure.promote(["(a and"])
+
+
+@pytest.mark.django_db
+def test_copy_falls_back_to_the_full_solve(settings, monkeypatch):
+    with RepoContentFactory(repo_name="copy-fallback-source") as repo:
+        root, leaf = repo.add_packages(
+            ["root", "leaf"], metadata={"root": {"requires": [["leaf", "", "", "", ""]]}}
+        )
+    dest_repo = RpmRepository.objects.create(name="copy-fallback-dest")
+    name = _source_name(repo.version)
+    solver = Solver()
+    solver.load_source_repo(repo.version)
+    solver.load_target_repo(dest_repo.latest_version())
+    solver.finalize()
+    expected = solver.resolve_dependencies(
+        {name: Content.objects.filter(pk__in=[root])}, focus_installed=True
+    )[name]
+    settings.SOLVER_LAZY_LOADING = True
+    monkeypatch.setattr(
+        "pulp_rpm.app.tasks.copy.resolve_lazily", mock.Mock(side_effect=Fallback("nope"))
+    )
+
+    copy_content(
+        [
+            {
+                "source_repo_version": repo.version.pk,
+                "dest_repo": dest_repo.pk,
+                "content": [root],
+            }
+        ],
+        dependency_solving=True,
+    )
+
+    units = set(dest_repo.latest_version().content.values_list("pk", flat=True))
+    assert units == expected == {root, leaf}
 
 
 @pytest.mark.django_db

@@ -1,3 +1,6 @@
+import logging
+
+from django.conf import settings
 from django.db import transaction
 from django.db.models import BooleanField
 from django.db.models.expressions import RawSQL
@@ -5,7 +8,8 @@ from django.db.models.expressions import RawSQL
 from pulpcore.plugin.models import Content, RepositoryVersion
 from pulpcore.plugin.util import get_domain_pk
 
-from pulp_rpm.app.depsolving import Solver
+from pulp_rpm.app.depsolving import Solver, repo_version_name
+from pulp_rpm.app.lazy_depsolving import Fallback, resolve_lazily
 from pulp_rpm.app.models import (
     Modulemd,
     Package,
@@ -16,6 +20,34 @@ from pulp_rpm.app.models import (
     UpdateRecord,
 )
 from pulp_rpm.app.sql_utils import annotate_with_age, get_content_in_repoversion, safe_in
+
+logger = logging.getLogger(__name__)
+
+
+def _create_versions(solved, entries):
+    """Group solved units by destination repository and create one version per destination."""
+    entries_by_source = {entry["source_repo_name"]: entry for entry in entries}
+    dest_content = {}
+    for source_repo_name, units in solved.items():
+        entry = entries_by_source.get(source_repo_name)
+        if entry is None:
+            continue
+        dest_repo_version = entry["dest_repo_version"]
+        dest_repo = dest_repo_version.repository
+        base_version = dest_repo_version if entry["dest_version_provided"] else None
+        if dest_repo.pk not in dest_content:
+            dest_content[dest_repo.pk] = {
+                "repo": dest_repo,
+                "base_version": base_version,
+                "units": set(),
+            }
+        dest_content[dest_repo.pk]["units"].update(units)
+
+    for group in dest_content.values():
+        if not group["units"]:
+            continue
+        with group["repo"].new_version(base_version=group["base_version"]) as new_version:
+            new_version.add_content(Content.objects.filter(pk__in=group["units"]))
 
 
 def find_children_of_content(content, src_repo_version):
@@ -209,12 +241,7 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
             ) = process_entry(entry)
 
             content_in_repo = get_content_in_repoversion(source_repo_version)
-            if content_pks is None:
-                content_to_copy = content_in_repo
-            else:
-                user_selected = content_in_repo.filter(safe_in("pk", content_pks))
-                content_children = find_children_of_content(user_selected, source_repo_version)
-                content_to_copy = user_selected | content_children
+            content_to_copy = _content_to_copy(content_in_repo, content_pks, source_repo_version)
 
             base_version = dest_repo_version if dest_version_provided else None
             with dest_repo.new_version(base_version=base_version) as new_version:
@@ -223,69 +250,60 @@ def copy_content(config, dependency_solving, dependency_upgrade=False):
         # Dependency Solving Branch
         # =========================
 
-        # TODO: a more structured way to store this state would be nice.
-        content_to_copy = {}
-        repo_mapping = {}
-        libsolv_repo_names = {}
-        base_versions = {}
-
-        solver = Solver()
-
+        entries = []
         for entry in config:
             (
                 source_repo_version,
                 dest_repo_version,
-                dest_repo,
+                _dest_repo,
                 content_pks,
                 dest_version_provided,
             ) = process_entry(entry)
 
-            repo_mapping[source_repo_version] = dest_repo_version
-            base_versions[source_repo_version] = dest_version_provided
-
-            # Load the content from the source and destination repository versions into the solver
-            source_repo_name = solver.load_source_repo(source_repo_version)
-            solver.load_target_repo(dest_repo_version)
-
-            # Store the correspondance between the libsolv name of a repo version and the
-            # actual Pulp repo version, so that we can work backwards to get the latter
-            # from the former.
-            libsolv_repo_names[source_repo_name] = source_repo_version
+            source_repo_name = repo_version_name(source_repo_version)
 
             # Find all of the matching content in the repository version, then determine
             # child relationships (e.g. RPM children of Errata/Advisories), then combine
             # those two sets to copy the specified content + children.
-            content_in_repo = get_content_in_repoversion(source_repo_version)
-            content_to_copy[source_repo_name] = _content_to_copy(
-                content_in_repo, content_pks, source_repo_version
+            if content_pks is None:
+                content = None
+            else:
+                content = _content_to_copy(
+                    get_content_in_repoversion(source_repo_version),
+                    content_pks,
+                    source_repo_version,
+                )
+
+            entries.append(
+                {
+                    "source_repo_version": source_repo_version,
+                    "dest_repo_version": dest_repo_version,
+                    "source_repo_name": source_repo_name,
+                    "dest_version_provided": dest_version_provided,
+                    "content": content,
+                }
             )
 
-        solver.finalize()
+        solved = None
+        if settings.SOLVER_LAZY_LOADING:
+            try:
+                solved = resolve_lazily(entries, focus_installed=not dependency_upgrade)
+            except Fallback as exc:
+                logger.info("Lazy dependency solving fell back to full: %s", exc.reason)
 
-        content_to_copy = solver.resolve_dependencies(
-            content_to_copy, focus_installed=not dependency_upgrade
-        )
+        if solved is None:
+            solver = Solver()
+            content_to_copy = {}
+            for entry in entries:
+                solver.load_source_repo(entry["source_repo_version"])
+                solver.load_target_repo(entry["dest_repo_version"])
+                content = entry["content"]
+                if content is None:
+                    content = get_content_in_repoversion(entry["source_repo_version"])
+                content_to_copy[entry["source_repo_name"]] = content
+            solver.finalize()
+            solved = solver.resolve_dependencies(
+                content_to_copy, focus_installed=not dependency_upgrade
+            )
 
-        # Group units by destination repository before creating new versions.
-        # Each config entry loaded its own instance of the destination repository, so
-        # calling new_version() once per entry would reuse the same stale next_version
-        # and violate the unique (repository, number) constraint on RepositoryVersion.
-        # The viewset ensures entries sharing a destination share a dest_base_version.
-        dest_content = {}
-        for from_repo, units in content_to_copy.items():
-            src_repo_version = libsolv_repo_names[from_repo]
-            dest_repo_version = repo_mapping[src_repo_version]
-            base_version = dest_repo_version if base_versions[src_repo_version] else None
-            dest_repo = dest_repo_version.repository
-            if dest_repo.pk not in dest_content:
-                dest_content[dest_repo.pk] = {
-                    "repo": dest_repo,
-                    "base_version": base_version,
-                    "units": set(),
-                }
-            dest_content[dest_repo.pk]["units"].update(units)
-        for d in dest_content.values():
-            if not d["units"]:
-                continue
-            with d["repo"].new_version(base_version=d["base_version"]) as new_version:
-                new_version.add_content(Content.objects.filter(pk__in=d["units"]))
+        _create_versions(solved, entries)
