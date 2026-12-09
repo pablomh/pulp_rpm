@@ -1,5 +1,19 @@
+import json
+
 from django.db import connection
 
+from pulpcore.plugin.util import get_domain_pk
+
+from pulp_rpm.app.depsolving import RPM_FIELDS
+from pulp_rpm.app.models import Modulemd, ModulemdDefaults, Package
+from pulp_rpm.app.sql_utils import get_content_in_repoversion
+
+PROVIDES_NAMES_SQL = "jsonb_path_query_array(rpm_package.provides, '$[*][0]')"
+_DEPENDENCY_COUNT_SQL = "coalesce(jsonb_array_length({alias}.requires), 0) + coalesce(jsonb_array_length({alias}.provides), 0)"
+SCOPED_LOOKUP_MAX_PACKAGES = 5000
+DOMAIN_LOOKUP_MIN_PACKAGES = 10000
+PROVIDER_BATCH_SIZE = 100
+LAZY_RPM_FIELDS = tuple(field for field in RPM_FIELDS if field != "files")
 WORK_SHARE_LIMIT = 0.1  # measured safe band; catches both kernel losses
 DEPENDENCY_WEIGHT = 0.00000408  # measured full-load cost per requires/provides entry, in seconds
 FILE_WEIGHT = 0.00000233  # measured full-load cost per file entry, in seconds
@@ -47,3 +61,204 @@ class WorkShare:
             return None
         remaining = self.total_units * self.threshold - self.spent
         return max(1, int(max(0.0, remaining) / min(DEPENDENCY_WEIGHT, FILE_WEIGHT)))
+
+
+def _version_counts(repo_version):
+    counts = getattr(repo_version, "counts", None)
+    if counts is None:
+        raise Fallback("repository version has no content counts")
+    rows = dict(counts.filter(count_type="P").values_list("content_type", "count"))
+    packages = rows.get(Package.get_pulp_type(), 0)
+    return (
+        packages,
+        rows.get(Modulemd.get_pulp_type(), 0),
+        rows.get(ModulemdDefaults.get_pulp_type(), 0),
+    )
+
+
+def _evr_matches(epoch, version, release, spec):
+    epoch = str(epoch) if epoch not in (None, "") else "0"
+    return version == spec[1] and epoch == spec[0] and (not spec[2] or (release or "") == spec[2])
+
+
+def _accepts_row(row, versions):
+    entries = row["provides"] or ()
+    names = {row["name"]} | {entry[0] for entry in entries if entry and entry[0]}
+    if any(
+        entry
+        and entry[0] in versions
+        and (
+            entry[1] != "EQ"
+            or any(_evr_matches(entry[2], entry[3], entry[4], spec) for spec in versions[entry[0]])
+        )
+        for entry in entries
+    ):
+        return True
+    if any(
+        row["name"] == name
+        and any(_evr_matches(row["epoch"], row["version"], row["release"], spec) for spec in specs)
+        for name, specs in versions.items()
+    ):
+        return True
+    return any(name not in versions for name in names)
+
+
+def _query_dicts(sql, params):
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+        columns = [column.name for column in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    for row in rows:
+        for field in ("provides", "requires"):
+            if isinstance(row.get(field), str):
+                row[field] = json.loads(row[field])
+    return rows
+
+
+class VersionFacts:
+    def __init__(self, repo_version, budget):
+        self.repo_version = repo_version
+        self.budget = budget
+        self.package_count, self.module_count, self.default_count = _version_counts(repo_version)
+        self._content_ids = None
+        self._stored_bytes = None
+
+    @property
+    def stored_bytes(self):
+        if self._stored_bytes is None:
+            columns = " + ".join(
+                "pg_column_size(p.{})".format(field) for field in RPM_FIELDS if field != "pk"
+            )
+            sql = (
+                "SELECT coalesce(sum(" + columns + "), 0) AS stored_bytes FROM rpm_package p"
+                " WHERE p.content_ptr_id IN (SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s)"
+            )
+            self._stored_bytes = _query_dicts(sql, [self.repo_version.pk])[0]["stored_bytes"]
+        return self._stored_bytes
+
+    @property
+    def content_ids(self):
+        if self._content_ids is None:
+            self._content_ids = frozenset(
+                get_content_in_repoversion(self.repo_version).values_list("pk", flat=True)
+            )
+        return self._content_ids
+
+    def _match_counts(self, predicate, params, budget):
+        if self.package_count > DOMAIN_LOOKUP_MIN_PACKAGES:
+            sql = (
+                "SELECT rpm_package.content_ptr_id, "
+                + _DEPENDENCY_COUNT_SQL.format(alias="rpm_package")
+                + " FROM rpm_package WHERE rpm_package._pulp_domain_id = %s AND ("
+                + predicate
+                + ")"
+            )
+            arguments = [get_domain_pk(), *params]
+        elif self.package_count <= SCOPED_LOOKUP_MAX_PACKAGES:
+            sql = (
+                "WITH matched AS MATERIALIZED (SELECT content_ptr_id FROM rpm_package WHERE _pulp_domain_id = %s AND ("
+                + predicate
+                + ")),"
+                " scoped AS MATERIALIZED (SELECT content_ptr_id FROM matched WHERE content_ptr_id IN (SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s))"
+                " SELECT p.content_ptr_id, "
+                + _DEPENDENCY_COUNT_SQL.format(alias="p")
+                + " AS dependency_count FROM rpm_package p JOIN scoped s ON p.content_ptr_id = s.content_ptr_id"
+            )
+            arguments = [get_domain_pk(), *params, self.repo_version.pk]
+        else:
+            sql = (
+                "WITH scoped AS MATERIALIZED (SELECT unnest(content_ids) AS id FROM core_repositoryversion WHERE pulp_id = %s)"
+                " SELECT rpm_package.content_ptr_id, "
+                + _DEPENDENCY_COUNT_SQL.format(alias="rpm_package")
+                + " AS dependency_count FROM rpm_package JOIN scoped ON rpm_package.content_ptr_id = scoped.id WHERE rpm_package._pulp_domain_id = %s AND ("
+                + predicate
+                + ")"
+            )
+            arguments = [self.repo_version.pk, get_domain_pk(), *params]
+        limit = budget.limit()
+        if limit is not None:
+            sql += " LIMIT %s"
+            arguments.append(limit)
+        budget.set_timeout()
+        with connection.cursor() as cursor:
+            cursor.execute(sql, arguments)
+            rows = cursor.fetchall()
+        if limit is not None and len(rows) >= limit:
+            raise Fallback("work share exceeded")
+        if self.package_count > DOMAIN_LOOKUP_MIN_PACKAGES:
+            return [(pk, count) for pk, count in rows if pk in self.content_ids]
+        return rows
+
+    def _matched_rows(self, predicate, params, budget):
+        matches = self._match_counts(predicate, params, budget)
+        budget.check(sum(count for _, count in matches) * DEPENDENCY_WEIGHT)
+        if not matches:
+            return []
+        return self._fetch_rows_by_pks([pk for pk, _ in matches])
+
+    def _minimal_rows(self, pks, names):
+        sql = (
+            "SELECT p.content_ptr_id AS pk, p.name, p.epoch, p.version, p.release, coalesce((SELECT jsonb_agg(e)"
+            " FROM jsonb_array_elements(coalesce(p.provides,'[]'::jsonb)) e WHERE e->>0 = ANY(%s)), '[]'::jsonb) AS provides"
+            " FROM rpm_package p WHERE p.content_ptr_id = ANY(%s)"
+        )
+        self.budget.set_timeout()
+        with connection.cursor() as cursor:
+            cursor.execute(sql, [list(names), list(pks)])
+            columns = [column.name for column in cursor.description]
+            rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        for row in rows:
+            if isinstance(row["provides"], str):
+                row["provides"] = json.loads(row["provides"])
+        return rows
+
+    def _fetch_rows_by_pks(self, pks):
+        columns = ", ".join("p.{}".format(field) for field in LAZY_RPM_FIELDS)
+        columns = columns.replace("p.pk", "p.content_ptr_id AS pk", 1)
+        rows_sql = "SELECT " + columns + " FROM rpm_package p WHERE p.content_ptr_id = ANY(%s)"
+        self.budget.set_timeout()
+        return _query_dicts(rows_sql, [list(pks)])
+
+    def providers(self, capabilities, versions=None):
+        capabilities = list(dict.fromkeys(capabilities))
+        if not capabilities or not self.package_count:
+            return []
+        names = list(dict.fromkeys(capabilities))
+        batches = (
+            [names]
+            if SCOPED_LOOKUP_MAX_PACKAGES < self.package_count <= DOMAIN_LOOKUP_MIN_PACKAGES
+            else [
+                names[i : i + PROVIDER_BATCH_SIZE]
+                for i in range(0, len(names), PROVIDER_BATCH_SIZE)
+            ]
+        )
+        queries = [
+            (
+                "(name = ANY(%s) OR {} ?| %s)".format(PROVIDES_NAMES_SQL),
+                [batch, batch],
+            )
+            for batch in batches
+        ]
+        if not versions:
+            rows = {}
+            for predicate, params in queries:
+                rows.update(
+                    (row["pk"], row) for row in self._matched_rows(predicate, params, self.budget)
+                )
+            return list(rows.values())
+        counts = {}
+        for predicate, params in queries:
+            counts.update(self._match_counts(predicate, params, self.budget))
+        if not counts:
+            return []
+        accepted = [
+            row for row in self._minimal_rows(counts, versions) if _accepts_row(row, versions)
+        ]
+        self.budget.check(sum(counts[row["pk"]] for row in accepted) * DEPENDENCY_WEIGHT)
+        return self._fetch_rows_by_pks([row["pk"] for row in accepted]) if accepted else []
+
+    def units_named(self, names):
+        names = list(dict.fromkeys(names))
+        if not names or not self.package_count:
+            return []
+        return self._matched_rows("name = ANY(%s)", [names], self.budget)
