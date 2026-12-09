@@ -1,6 +1,7 @@
 import functools
 import json
 
+import solv
 from django.db import connection
 
 from pulpcore.plugin.util import get_domain_pk
@@ -328,6 +329,38 @@ class VersionFacts:
         self.budget.check(sum(counts[row["pk"]] for row in accepted) * DEPENDENCY_WEIGHT)
         return self._fetch_rows_by_pks([row["pk"] for row in accepted]) if accepted else []
 
+    def path_providers(self, paths):
+        paths = list(dict.fromkeys(paths))
+        if not paths or not self.package_count:
+            return [], {}
+        rows = self._matched_rows("{} ?| %s".format(PROVIDES_NAMES_SQL), [paths], self.budget)
+        matched_paths = {}
+        wanted = set(paths)
+        for row in rows:
+            provided = {
+                provide[0] for provide in row["provides"] or () if provide and provide[0] in wanted
+            }
+            if provided:
+                matched_paths.setdefault(row["pk"], set()).update(provided)
+        owners_sql = (
+            "SELECT p.content_ptr_id, array_agg(DISTINCT (f->>1) || (f->>2)) FROM rpm_package p"
+            " CROSS JOIN LATERAL jsonb_array_elements(p.files) AS f"
+            " WHERE p.content_ptr_id IN (SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s)"
+            " AND (f->>1) || (f->>2) = ANY(%s) GROUP BY p.content_ptr_id"
+        )
+        self.budget.check(len(paths) * FILE_WEIGHT)
+        self.budget.set_timeout()
+        with connection.cursor() as cursor:
+            cursor.execute(owners_sql, [self.repo_version.pk, paths])
+            owners = cursor.fetchall()
+        for pk, owned in owners:
+            matched_paths.setdefault(pk, set()).update(owned)
+        known = {row["pk"] for row in rows}
+        owned_rows = self._fetch_rows_by_pks(pk for pk, _ in owners if pk not in known)
+        rows += owned_rows
+        deduplicated = {row["pk"]: row for row in rows}
+        return list(deduplicated.values()), matched_paths
+
     def units_named(self, names):
         names = list(dict.fromkeys(names))
         if not names or not self.package_count:
@@ -340,6 +373,7 @@ class LazyPool:
         self.repo_names = [n for n in dict.fromkeys(repo_names) if n != COMBINED_TARGET_REPO_NAME]
         self.repo_names.append(COMBINED_TARGET_REPO_NAME)
         self._rows = {name: {} for name in self.repo_names}
+        self._files = {name: {} for name in self.repo_names}
         self._dirty = True
         self._build()
 
@@ -363,13 +397,29 @@ class LazyPool:
             for row in sorted(self._rows[repo_name].values(), key=lambda row: row["pk"]):
                 solvable = rpm_to_solvable(repo, row)
                 self.solver.mapping.register(row["pk"], solvable, repo_name)
+            for pk, paths in self._files[repo_name].items():
+                solvable = self.solver.mapping.get_solvable(pk, repo_name)
+                if solvable is None:
+                    continue
+                for path in paths:
+                    dirname, _, filename = path.rpartition("/")
+                    if dirname and filename:
+                        repodata = self._repodata[repo_name]
+                        repodata.add_dirstr(
+                            solvable.id,
+                            solv.SOLVABLE_FILELIST,
+                            repodata.str2dir(dirname + "/"),
+                            filename,
+                        )
             self._repodata[repo_name].internalize()
         self._dirty = False
 
-    def add(self, repo_name, rows=()):
+    def add(self, repo_name, rows=(), file_paths=None):
         before = len(self._rows[repo_name])
         self._rows[repo_name].update((row["pk"], row) for row in rows)
-        self._dirty = self._dirty or len(self._rows[repo_name]) > before
+        self._dirty = self._dirty or len(self._rows[repo_name]) > before or bool(file_paths)
+        for pk, paths in (file_paths or {}).items():
+            self._files[repo_name].setdefault(pk, set()).update(paths)
 
     def solve(self, selected, focus_installed):
         self._build()

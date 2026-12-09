@@ -16,6 +16,7 @@ from pulp_rpm.app.capabilities import (
 from pulp_rpm.app.depsolving import COMBINED_TARGET_REPO_NAME
 from pulp_rpm.app.lazy_facts import (
     DEPENDENCY_WEIGHT,
+    FILE_WEIGHT,
     LAZY_RPM_FIELDS,
     Fallback,
     LazyPool,
@@ -99,12 +100,14 @@ class Closure:
         self.candidate_names = set()
         self.loaded_arches = {}
         self.seeded = set()
+        self.scanned_paths = collections.defaultdict(set)
         self.jobs = collections.defaultdict(set)
 
-    def _admit(self, repo_name, rows, candidate=True):
+    def _admit(self, repo_name, rows, candidate=True, file_paths=None):
         dependencies = sum(len(row["requires"] or ()) + len(row["provides"] or ()) for row in rows)
-        work = dependencies * DEPENDENCY_WEIGHT
-        self.pool.add(repo_name, rows)
+        file_entries = sum(len(paths) for paths in (file_paths or {}).values())
+        work = dependencies * DEPENDENCY_WEIGHT + file_entries * FILE_WEIGHT
+        self.pool.add(repo_name, rows, file_paths)
         if repo_name != COMBINED_TARGET_REPO_NAME:
             for dest in self.dest_versions:
                 if self.facts[dest.pk].package_count:
@@ -131,13 +134,23 @@ class Closure:
             )
             self._admit(source_name, rows)
 
-    def _cover(self, caps, rows):
+    def _scan_paths(self, version, facts, paths, repo_name, candidate):
+        new_paths = [path for path in paths if path not in self.scanned_paths[version.pk]]
+        if not new_paths:
+            return [], {}
+        rows, file_paths = facts.path_providers(new_paths)
+        self.scanned_paths[version.pk].update(new_paths)
+        self._admit(repo_name, rows, candidate=candidate, file_paths=file_paths)
+        return rows, file_paths
+
+    def _cover(self, caps, rows, owned_paths=None):
         for row in rows:
             names = {row["name"]} | {
                 provide[0] for provide in row["provides"] or () if provide and provide[0]
             }
+            owned = (owned_paths or {}).get(row["pk"], ())
             for cap in caps:
-                if cap in names:
+                if cap in names or cap in owned:
                     self.installed_cover[cap].add(row["name"])
 
     def _split_needed(self, caps):
@@ -183,6 +196,18 @@ class Closure:
         self.processed.update(caps)
         self._promote_displaced()
 
+    def _path_wave(self, caps):
+        for dest in self.dest_versions:
+            rows, file_paths = self._scan_paths(
+                dest, self.facts[dest.pk], caps, COMBINED_TARGET_REPO_NAME, False
+            )
+            self._cover(caps, rows, file_paths)
+        needed = self._split_needed(caps)
+        for source_name, source in self.source_versions.items():
+            self._scan_paths(source, self.facts[source.pk], sorted(needed), source_name, True)
+        self.processed.update(caps)
+        self._promote_displaced()
+
     def _promote_displaced(self):
         for cap in list(self.deferred):
             if self.installed_cover.get(cap, set()) & self.candidate_names:
@@ -195,9 +220,11 @@ class Closure:
         caps = set(self.frontier) - self.processed
         if not caps:
             return False
-        if any(cap.startswith("/") for cap in caps):
-            raise Fallback("file dependencies are resolved in full")
-        self._name_wave(sorted(caps))
+        name_caps = sorted(cap for cap in caps if not cap.startswith("/"))
+        if name_caps:
+            self._name_wave(name_caps)
+        else:
+            self._path_wave(sorted(caps))
         return True
 
     def promote(self, missing):
