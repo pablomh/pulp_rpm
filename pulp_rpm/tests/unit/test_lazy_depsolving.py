@@ -735,6 +735,48 @@ def test_copy_falls_back_to_the_full_solve(settings, monkeypatch):
     assert units == expected == {root, leaf}
 
 
+def test_promote_displaced_reopens_a_deferred_capability():
+    closure = Closure({}, {}, {}, WorkShare(unlimited=True), None, True)
+    closure.frontier = {"tool": None}
+    closure.processed = {"tool"}
+    closure.deferred = {"tool"}
+    closure.installed_cover = {"tool": {"tool"}}
+    closure.candidate_names = {"tool"}
+
+    closure._promote_displaced()
+
+    assert closure.deferred == set()
+    assert closure.processed == set()
+    assert closure.promoted == {"tool"}
+    assert closure.frontier == {"tool": None}
+
+
+@pytest.mark.django_db
+def test_lazy_promotes_a_displaced_installed_provider():
+    with RepoContentFactory(repo_name="displaced-source") as repo:
+        root = repo.add_package(
+            "root", {"requires": [["tool", "", "", "", ""], ["other", "", "", "", ""]]}
+        )
+        repo.add_package(
+            "tool",
+            {
+                "version": "2.0",
+                "provides": [["tool", "EQ", "0", "2.0", "1"], ["extra-cap", "", "", "", ""]],
+            },
+        )
+        repo.add_package(
+            "other",
+            {"requires": [["extra-cap", "", "", "", ""]], "provides": [["other", "", "", "", ""]]},
+        )
+        _fill(repo, "displaced")
+    with RepoContentFactory(repo_name="displaced-dest") as dest:
+        dest.add_package("tool", {"version": "1.0", "provides": [["tool", "EQ", "0", "1.0", "1"]]})
+        _fill(dest, "displaced-dest")
+    lazy, full = _compare(repo.version, dest.version, [root])
+
+    assert lazy == full
+
+
 @pytest.mark.django_db
 def test_range_requirement_keeps_looking_up_every_build():
     with RepoContentFactory(repo_name="range-build-source") as repo:
@@ -762,3 +804,109 @@ def test_range_requirement_keeps_looking_up_every_build():
 
     lazy, full = _compare(source_version, dest_version, [root])
     assert lazy == full == {root, newest}
+
+
+@pytest.mark.django_db
+def test_lazy_prunes_a_capability_installed_in_the_destination():
+    with RepoContentFactory(repo_name="installed-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["shared-cap", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(
+            ["source-provider"],
+            metadata={"source-provider": {"provides": [["shared-cap", "EQ", "0", "2.0", "1"]]}},
+        )
+        _fill(repo, "installed")
+    source_version = repo.version
+
+    with RepoContentFactory(repo_name="installed-dest") as dest_repo:
+        dest_repo.add_packages(
+            ["installed-provider"],
+            metadata={"installed-provider": {"provides": [["shared-cap", "EQ", "0", "1.0", "1"]]}},
+        )
+        _fill(dest_repo, "installed-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_an_installed_package_with_a_source_only_dependency():
+    with RepoContentFactory(repo_name="dontfix-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["installed-pkg", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(["needed"])
+        _fill(repo, "dontfix")
+    source_version = repo.version
+
+    with RepoContentFactory(repo_name="dontfix-dest") as dest_repo:
+        dest_repo.add_packages(
+            ["installed-pkg"],
+            metadata={"installed-pkg": {"requires": [["needed", "", "", "", ""]]}},
+        )
+        _fill(dest_repo, "dontfix-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_prunes_installed_provider_but_not_in_upgrade_mode():
+    with RepoContentFactory(repo_name="upgrade-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["tool", "", "", "", ""]]}}
+        )[0]
+        newer = repo.add_packages(["tool"], metadata={"tool": {"version": "2.0"}})[0]
+        _fill(repo, "upgrade")
+    source_version = repo.version
+
+    with RepoContentFactory(repo_name="upgrade-dest") as dest_repo:
+        dest_repo.add_packages(["tool"], metadata={"tool": {"version": "1.0"}})
+        _fill(dest_repo, "upgrade-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [root], focus_installed=True)
+    assert lazy == full
+
+    lazy, full = _compare(source_version, dest_version, [root], focus_installed=False)
+    assert lazy == full
+    assert newer in lazy
+
+
+@pytest.mark.django_db
+def test_lazy_promotes_a_versioned_requirement_covered_by_an_older_installed_package():
+    with RepoContentFactory(repo_name="versioned-source") as repo:
+        bar = repo.add_packages(
+            ["bar"], metadata={"bar": {"requires": [["foo", "GE", "0", "2.0", "1"]]}}
+        )[0]
+        newer = repo.add_packages(
+            ["foo"],
+            metadata={
+                "foo": {
+                    "version": "2.0",
+                    "provides": [["foo", "EQ", "0", "2.0", "1"]],
+                }
+            },
+        )[0]
+        _fill(repo, "versioned")
+    source_version = repo.version
+
+    with RepoContentFactory(repo_name="versioned-dest") as dest_repo:
+        dest_repo.add_packages(
+            ["foo"],
+            metadata={
+                "foo": {
+                    "version": "1.0",
+                    "provides": [["foo", "EQ", "0", "1.0", "1"]],
+                }
+            },
+        )
+        _fill(dest_repo, "versioned-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [bar])
+    assert lazy == full
+    assert newer in lazy

@@ -93,6 +93,9 @@ class Closure:
         self.focus_installed = focus_installed
         self.frontier = {}
         self.processed = set()
+        self.deferred = set()
+        self.promoted = set()
+        self.installed_cover = collections.defaultdict(set)
         self.candidate_names = set()
         self.loaded_arches = {}
         self.seeded = set()
@@ -123,15 +126,43 @@ class Closure:
             )
             self._admit(source_name, rows)
 
+    def _cover(self, caps, rows):
+        for row in rows:
+            names = {row["name"]} | {
+                provide[0] for provide in row["provides"] or () if provide and provide[0]
+            }
+            for cap in caps:
+                if cap in names:
+                    self.installed_cover[cap].add(row["name"])
+
+    def _split_needed(self, caps):
+        needed = set()
+        for cap in caps:
+            cover = self.installed_cover.get(cap)
+            if (
+                self.focus_installed
+                and cap not in self.promoted
+                and cover
+                and not (cover & self.candidate_names)
+            ):
+                self.deferred.add(cap)
+            else:
+                needed.add(cap)
+        return needed
+
     def _name_wave(self, caps):
         versions = {cap: self.frontier[cap] for cap in caps if self.frontier.get(cap)}
         for dest in self.dest_versions:
             rows = self.facts[dest.pk].providers(caps, versions)
             self._admit(COMBINED_TARGET_REPO_NAME, rows, candidate=False)
+            self._cover(caps, rows)
+        needed = self._split_needed(caps)
         for source_name, source in self.source_versions.items():
             self._admit(
                 source_name,
-                self.facts[source.pk].providers(caps, versions),
+                self.facts[source.pk].providers(
+                    sorted(needed), {cap: versions[cap] for cap in needed if cap in versions}
+                ),
             )
         pending = _name_groups(self.loaded_arches, self.seeded, self.focus_installed)
         if pending:
@@ -145,6 +176,15 @@ class Closure:
                 )
             self.seeded.update(pending)
         self.processed.update(caps)
+        self._promote_displaced()
+
+    def _promote_displaced(self):
+        for cap in list(self.deferred):
+            if self.installed_cover.get(cap, set()) & self.candidate_names:
+                self.deferred.discard(cap)
+                self.processed.discard(cap)
+                self.promoted.add(cap)
+                self.frontier.setdefault(cap, None)
 
     def wave(self):
         caps = set(self.frontier) - self.processed
@@ -163,10 +203,16 @@ class Closure:
                 raise Fallback("unparseable dependency {}".format(dependency))
             for leaf in leaves:
                 for cap in capability_lookup_names(leaf):
-                    if cap not in self.processed or self.frontier.get(cap) is not None:
+                    if (
+                        cap in self.deferred
+                        or cap not in self.processed
+                        or self.frontier.get(cap) is not None
+                    ):
                         promote.add(cap)
         for cap in promote:
+            self.deferred.discard(cap)
             self.processed.discard(cap)
+            self.promoted.add(cap)
             self.frontier[cap] = None
         return bool(promote)
 
