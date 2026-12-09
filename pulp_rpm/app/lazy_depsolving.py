@@ -1,0 +1,220 @@
+import collections
+import logging
+
+import solv
+from django.db import transaction
+from django.db.utils import OperationalError
+
+from pulpcore.plugin.models import Content
+
+from pulp_rpm.app.capabilities import (
+    NATIVE_ARCHES,
+    capability_lookup_names,
+    dependency_capabilities,
+    is_rich_dependency,
+)
+from pulp_rpm.app.depsolving import COMBINED_TARGET_REPO_NAME
+from pulp_rpm.app.lazy_facts import (
+    DEPENDENCY_WEIGHT,
+    LAZY_RPM_FIELDS,
+    Fallback,
+    LazyPool,
+    VersionFacts,
+    WorkShare,
+    _merge_requirements,
+    _requirements,
+)
+from pulp_rpm.app.models import Modulemd, Package
+from pulp_rpm.app.sql_utils import safe_in
+
+logger = logging.getLogger(__name__)
+
+
+def missing_capabilities(problems):
+    missing = set()
+    rule_types = (
+        solv.Solver.SOLVER_RULE_JOB_NOTHING_PROVIDES_DEP,
+        solv.Solver.SOLVER_RULE_JOB_UNKNOWN_PACKAGE,
+        solv.Solver.SOLVER_RULE_PKG_NOTHING_PROVIDES_DEP,
+        solv.Solver.SOLVER_RULE_PKG_REQUIRES,
+    )
+    for problem in problems:
+        for rule in problem.findallproblemrules():
+            for info in rule.allinfos() or [rule.info()]:
+                if info and info.type in rule_types and info.dep:
+                    dependency = str(info.dep)
+                    missing.add(
+                        dependency if is_rich_dependency(dependency) else dependency.split()[0]
+                    )
+    return missing
+
+
+def _name_groups(loaded_arches, seeded, focus_installed):
+    return {
+        name
+        for name, arches in loaded_arches.items()
+        if name not in seeded
+        and (not focus_installed or any(arch not in NATIVE_ARCHES for arch in arches))
+    }
+
+
+def _entries(entries):
+    source_versions = {}
+    dest_versions = {}
+    passthrough = collections.defaultdict(set)
+    selected_packages = collections.defaultdict(set)
+    selected_modules = collections.defaultdict(set)
+    for entry in entries:
+        content = entry["content"]
+        if content is None:
+            raise Fallback("copy-all is solved in full")
+        source = entry["source_repo_version"]
+        dest = entry["dest_repo_version"]
+        source_name = entry["source_repo_name"]
+        source_versions[source_name], dest_versions[dest.pk] = source, dest
+        package_type = Package.get_pulp_type()
+        module_type = Modulemd.get_pulp_type()
+        for pk, pulp_type in content.values_list("pk", "pulp_type"):
+            passthrough[source_name].add(pk)
+            if pulp_type == package_type:
+                selected_packages[source_name].add(pk)
+            elif pulp_type == module_type:
+                selected_modules[source_name].add(pk)
+    return source_versions, dest_versions, passthrough, selected_packages, selected_modules
+
+
+class Closure:
+    def __init__(self, source_versions, dest_versions, facts, budget, pool, focus_installed):
+        self.source_versions = source_versions
+        self.dest_versions = list(dest_versions.values())
+        self.facts = facts
+        self.budget = budget
+        self.pool = pool
+        self.focus_installed = focus_installed
+        self.frontier = {}
+        self.processed = set()
+        self.candidate_names = set()
+        self.loaded_arches = {}
+        self.seeded = set()
+        self.jobs = collections.defaultdict(set)
+
+    def _admit(self, repo_name, rows, candidate=True):
+        dependencies = sum(len(row["requires"] or ()) + len(row["provides"] or ()) for row in rows)
+        work = dependencies * DEPENDENCY_WEIGHT
+        self.pool.add(repo_name, rows)
+        if candidate:
+            self.budget.check(work)
+            self.budget.spent += work
+            for row in rows:
+                self.loaded_arches.setdefault(row["name"], set()).add(row["arch"] or "noarch")
+            self.candidate_names.update(row["name"] for row in rows)
+            for row in rows:
+                _merge_requirements(self.frontier, _requirements(row))
+
+    def seed_selection(self, selected_packages, selected_modules):
+        if any(selected_modules.values()):
+            raise Fallback("module selection is resolved in full")
+        for source_name, pks in selected_packages.items():
+            self.jobs[source_name].update(pks)
+        for source_name, pks in selected_packages.items():
+            selected = Content.objects.filter(safe_in("pk", pks), pulp_type=Package.get_pulp_type())
+            rows = list(
+                Package.objects.filter(pk__in=selected.values("pk")).values(*LAZY_RPM_FIELDS)
+            )
+            self._admit(source_name, rows)
+
+    def _name_wave(self, caps):
+        versions = {cap: self.frontier[cap] for cap in caps if self.frontier.get(cap)}
+        for dest in self.dest_versions:
+            rows = self.facts[dest.pk].providers(caps, versions)
+            self._admit(COMBINED_TARGET_REPO_NAME, rows, candidate=False)
+        for source_name, source in self.source_versions.items():
+            self._admit(
+                source_name,
+                self.facts[source.pk].providers(caps, versions),
+            )
+        pending = _name_groups(self.loaded_arches, self.seeded, self.focus_installed)
+        if pending:
+            for source_name, source in self.source_versions.items():
+                self._admit(source_name, self.facts[source.pk].units_named(sorted(pending)))
+            for dest in self.dest_versions:
+                self._admit(
+                    COMBINED_TARGET_REPO_NAME,
+                    self.facts[dest.pk].units_named(sorted(pending)),
+                    candidate=False,
+                )
+            self.seeded.update(pending)
+        self.processed.update(caps)
+
+    def wave(self):
+        caps = set(self.frontier) - self.processed
+        if not caps:
+            return False
+        if any(cap.startswith("/") for cap in caps):
+            raise Fallback("file dependencies are resolved in full")
+        self._name_wave(sorted(caps))
+        return True
+
+    def promote(self, missing):
+        promote = set()
+        for dependency in missing:
+            leaves = dependency_capabilities(dependency)
+            if leaves is None:
+                raise Fallback("unparseable dependency {}".format(dependency))
+            for leaf in leaves:
+                for cap in capability_lookup_names(leaf):
+                    if cap not in self.processed or self.frontier.get(cap) is not None:
+                        promote.add(cap)
+        for cap in promote:
+            self.processed.discard(cap)
+            self.frontier[cap] = None
+        return bool(promote)
+
+
+def _resolve_lazily(entries, focus_installed=True, budget=None):
+    (
+        source_versions,
+        dest_versions,
+        passthrough,
+        selected_packages,
+        selected_modules,
+    ) = _entries(entries)
+    if not any(selected_packages.values()) and not any(selected_modules.values()):
+        for source_name in source_versions:
+            passthrough.setdefault(source_name, set())
+        return dict(passthrough)
+    all_versions = {
+        version.pk: version
+        for version in list(source_versions.values()) + list(dest_versions.values())
+    }
+    if budget is None:
+        budget = WorkShare()
+    facts = {version.pk: VersionFacts(version, budget) for version in all_versions.values()}
+    if any(fact.module_count for fact in facts.values()):
+        raise Fallback("module repositories are resolved in full")
+    budget.attach(facts.values())
+    pool = LazyPool(set(source_versions) | {COMBINED_TARGET_REPO_NAME})
+    closure = Closure(source_versions, dest_versions, facts, budget, pool, focus_installed)
+    closure.seed_selection(selected_packages, selected_modules)
+    while True:
+        while closure.wave():
+            pass
+        solver, problems = pool.solve(closure.jobs, focus_installed)
+        if not closure.promote(missing_capabilities(problems)):
+            solved = pool.solver._result(solver, problems, passthrough)
+            logger.info(
+                "Lazy dependency solving: %d pool rows, %d resolved units",
+                sum(len(bucket) for bucket in pool._rows.values()),
+                sum(len(units) for units in solved.values()),
+            )
+            return solved
+
+
+def resolve_lazily(entries, focus_installed=True, budget=None):
+    try:
+        with transaction.atomic():
+            return _resolve_lazily(entries, focus_installed, budget)
+    except OperationalError as exc:
+        if "statement timeout" in str(exc).lower():
+            raise Fallback("statement timed out") from exc
+        raise

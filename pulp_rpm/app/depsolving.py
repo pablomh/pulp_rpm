@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 # combine them and determine what units actually go where afterwards.
 COMBINED_TARGET_REPO_NAME = "combined_target_repo"
 
+
+def repo_version_name(repo_version):
+    return "{}: version={}".format(repo_version.repository.name, repo_version.number)
+
+
 # Constants for loading data from the database.
 RPM_FIELDS = [
     "pk",
@@ -637,7 +642,7 @@ class Solver:
 
     def _repo_version_to_libsolv_name(self, repo_version):
         """Produce a name to use for the libsolv repo from the repo version."""
-        return "{}: version={}".format(repo_version.repository.name, repo_version.number)
+        return repo_version_name(repo_version)
 
     def _load_from_version(self, repo_version, as_target=False):
         """
