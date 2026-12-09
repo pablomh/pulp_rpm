@@ -1,9 +1,15 @@
+import functools
 import json
 
 from django.db import connection
 
 from pulpcore.plugin.util import get_domain_pk
 
+from pulp_rpm.app.capabilities import (
+    capability_lookup_names,
+    dependency_capabilities,
+    eq_requirement,
+)
 from pulp_rpm.app.depsolving import (
     COMBINED_TARGET_REPO_NAME,
     RPM_FIELDS,
@@ -106,6 +112,45 @@ def _accepts_row(row, versions):
     ):
         return True
     return any(name not in versions for name in names)
+
+
+def _merge_requirements(target, requirements):
+    for name, spec in requirements.items():
+        if name not in target:
+            target[name] = spec
+        elif target[name] is None or spec is None:
+            target[name] = None
+        else:
+            target[name] = target[name] | spec
+
+
+@functools.lru_cache(maxsize=4096)
+def _dependency_spec(dependency):
+    leaves = dependency_capabilities(dependency[0] if dependency else None)
+    if leaves is None:
+        return None
+    spec = eq_requirement(dependency)
+    return leaves, None if spec is None else frozenset({spec})
+
+
+@functools.lru_cache(maxsize=4096)
+def _capability_names(capability):
+    return frozenset(capability_lookup_names(capability))
+
+
+def _requirements(row):
+    capabilities = {}
+    for dependency in row["requires"] or ():
+        parsed = _dependency_spec(tuple(dependency) if dependency else ())
+        if parsed is None:
+            raise Fallback("unparseable dependency {}".format(dependency))
+        leaves, spec = parsed
+        for leaf in leaves:
+            _merge_requirements(
+                capabilities,
+                {name: spec for name in _capability_names(leaf)},
+            )
+    return capabilities
 
 
 def _query_dicts(sql, params):

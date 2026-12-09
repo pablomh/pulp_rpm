@@ -1,10 +1,17 @@
 """Tests for the lazy dependency resolver."""
 
+import uuid
 from unittest import mock
 
 import pytest
+from django.db import connection
+from django.db.utils import OperationalError
+
+from pulpcore.plugin.models import Content
 
 from pulp_rpm.app import lazy_facts
+from pulp_rpm.app.depsolving import Solver
+from pulp_rpm.app.lazy_depsolving import Closure, _entries, resolve_lazily
 from pulp_rpm.app.lazy_facts import (
     DEPENDENCY_WEIGHT,
     FILE_WEIGHT,
@@ -13,9 +20,13 @@ from pulp_rpm.app.lazy_facts import (
     LazyPool,
     VersionFacts,
     WorkShare,
+    _accepts_row,
     _evr_matches,
+    _merge_requirements,
+    _requirements,
     _version_counts,
 )
+from pulp_rpm.app.models import RpmRepository
 from pulp_rpm.tests.unit.utils.content_factory import RepoContentFactory
 
 
@@ -28,6 +39,43 @@ def _budget(stored_bytes=1_000_000, threshold=0.5, unlimited=False):
     budget = WorkShare(unlimited=unlimited, threshold=threshold)
     budget.attach([_Facts(stored_bytes)])
     return budget
+
+
+def _new_dest_repo():
+    repo = RpmRepository.objects.create(name=str(uuid.uuid4()))
+    return repo.latest_version()
+
+
+def _fill(repo, prefix, count=100):
+    repo.add_packages([f"{prefix}-filler-{i}" for i in range(count)])
+
+
+def _source_name(source_version):
+    return "{}: version={}".format(source_version.repository.name, source_version.number)
+
+
+def _compare(source_version, dest_version, selected_pks, focus_installed=True):
+    source_name = _source_name(source_version)
+    content = Content.objects.filter(pk__in=selected_pks)
+    entries = [
+        {
+            "source_repo_version": source_version,
+            "dest_repo_version": dest_version,
+            "source_repo_name": source_name,
+            "dest_version_provided": False,
+            "content": content,
+        }
+    ]
+    lazy = resolve_lazily(
+        entries, focus_installed=focus_installed, budget=WorkShare(unlimited=True)
+    )
+
+    solver = Solver()
+    solver.load_source_repo(source_version)
+    solver.load_target_repo(dest_version)
+    solver.finalize()
+    full = solver.resolve_dependencies({source_name: content}, focus_installed=focus_installed)
+    return lazy.get(source_name, set()), full.get(source_name, set())
 
 
 def test_work_share_totals_stored_bytes():
@@ -332,3 +380,349 @@ def test_lazy_pool_solves_the_selected_package():
     solved = pool.solver._result(solver, problems, {})
 
     assert solved[name] == {root, leaf}
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_a_chain():
+    with RepoContentFactory(repo_name="chain-source") as repo:
+        root, middle, leaf = repo.add_packages(
+            ["root", "middle", "leaf"],
+            metadata={
+                "root": {"requires": [["middle", "", "", "", ""]]},
+                "middle": {"requires": [["leaf", "", "", "", ""]]},
+            },
+        )
+        _fill(repo, "chain")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full == {root, middle, leaf}
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_a_cycle():
+    with RepoContentFactory(repo_name="cycle-source") as repo:
+        root, other = repo.add_packages(
+            ["root", "other"],
+            metadata={
+                "root": {"requires": [["other", "", "", "", ""]]},
+                "other": {"requires": [["root", "", "", "", ""]]},
+            },
+        )
+        _fill(repo, "cycle")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full == {root, other}
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_multiple_providers():
+    with RepoContentFactory(repo_name="fanout-source") as repo:
+        root, first, second = repo.add_packages(
+            ["root", "first", "second"],
+            metadata={
+                "root": {"requires": [["virtual-cap", "", "", "", ""]]},
+                "first": {"provides": [["virtual-cap", "EQ", "0", "1.0", "1"]]},
+                "second": {"provides": [["virtual-cap", "EQ", "0", "2.0", "1"]]},
+            },
+        )
+        _fill(repo, "fanout")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_a_rich_dependency():
+    with RepoContentFactory(repo_name="rich-source") as repo:
+        root = repo.add_packages(
+            ["root"],
+            metadata={"root": {"requires": [["(first and second)", "", "", "", ""]]}},
+        )[0]
+        first, second = repo.add_packages(["first", "second"])
+        _fill(repo, "rich")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full == {root, first, second}
+
+
+@pytest.mark.django_db
+def test_lazy_keeps_advisory_passthrough():
+    with RepoContentFactory(repo_name="advisory-source") as repo:
+        root = repo.add_packages(["root"])[0]
+        advisory = repo.add_advisory("ADV-1", package_names=["root"])
+        _fill(repo, "advisory")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root, advisory])
+    assert lazy == full
+    assert advisory in lazy
+
+
+@pytest.mark.django_db
+def test_work_share_falls_back_on_a_dependency_heavy_provider(monkeypatch):
+    provider_requires = [["cap-{}".format(i), "", "", "", ""] for i in range(6400)]
+    provider_provides = [["shared-cap", "EQ", "0", "1.0", "1"]]
+    with RepoContentFactory(repo_name="work-share-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["shared-cap", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(
+            ["provider-a", "provider-b"],
+            metadata={
+                name: {"requires": provider_requires, "provides": provider_provides}
+                for name in ("provider-a", "provider-b")
+            },
+        )
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    monkeypatch.setattr(WorkShare, "set_timeout", lambda self: None)
+    with mock.patch("pulp_rpm.app.lazy_facts.rpm_to_solvable") as convert:
+        with pytest.raises(Fallback, match="work share exceeded"):
+            resolve_lazily(
+                [
+                    {
+                        "source_repo_version": source_version,
+                        "dest_repo_version": dest_version,
+                        "source_repo_name": _source_name(source_version),
+                        "dest_version_provided": False,
+                        "content": Content.objects.filter(pk__in=[root]),
+                    }
+                ]
+            )
+    convert.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_small_closure_does_not_exhaust_the_work_share(monkeypatch):
+    with RepoContentFactory(repo_name="small-work-share-source") as repo:
+        root, leaf = repo.add_packages(
+            ["root", "leaf"],
+            metadata={"root": {"requires": [["leaf", "", "", "", ""]]}},
+        )
+        _fill(repo, "small-work-share")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    monkeypatch.setattr(WorkShare, "set_timeout", lambda self: None)
+    solved = resolve_lazily(
+        [
+            {
+                "source_repo_version": source_version,
+                "dest_repo_version": dest_version,
+                "source_repo_name": _source_name(source_version),
+                "dest_version_provided": False,
+                "content": Content.objects.filter(pk__in=[root]),
+            }
+        ]
+    )
+    assert solved[_source_name(source_version)] == {root, leaf}
+
+
+@pytest.mark.django_db
+def test_statement_timeout_falls_back(monkeypatch):
+    with RepoContentFactory(repo_name="timeout-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["leaf", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(["leaf"])
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+    entries = [
+        {
+            "source_repo_version": source_version,
+            "dest_repo_version": dest_version,
+            "source_repo_name": _source_name(source_version),
+            "dest_version_provided": False,
+            "content": Content.objects.filter(pk__in=[root]),
+        }
+    ]
+
+    def slow_match(self, predicate, params, budget):
+        budget.set_timeout()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_sleep(0.2)")
+
+    monkeypatch.setattr(VersionFacts, "_match_counts", slow_match)
+    with pytest.raises(Fallback, match="statement timed out"):
+        resolve_lazily(entries, budget=WorkShare(threshold=1.0))
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_a_multilib_name_group():
+    with RepoContentFactory(repo_name="multilib-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["lib", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(["lib"], metadata={"lib": {"arch": "aarch64"}})
+        repo.add_packages(["lib"], metadata={"lib": {"arch": "i686"}})
+        _fill(repo, "multilib")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_multiple_entries():
+    with RepoContentFactory(repo_name="multi-a-source") as repo_a:
+        root_a = repo_a.add_packages(
+            ["root-a"], metadata={"root-a": {"requires": [["dep-a", "", "", "", ""]]}}
+        )[0]
+        dep_a = repo_a.add_packages(["dep-a"])[0]
+        _fill(repo_a, "multi-a")
+    with RepoContentFactory(repo_name="multi-b-source") as repo_b:
+        root_b = repo_b.add_packages(
+            ["root-b"], metadata={"root-b": {"requires": [["dep-b", "", "", "", ""]]}}
+        )[0]
+        dep_b = repo_b.add_packages(["dep-b"])[0]
+        _fill(repo_b, "multi-b")
+
+    dest_version = _new_dest_repo()
+    name_a = _source_name(repo_a.version)
+    name_b = _source_name(repo_b.version)
+    content_a = Content.objects.filter(pk__in=[root_a])
+    content_b = Content.objects.filter(pk__in=[root_b])
+
+    lazy = resolve_lazily(
+        [
+            {
+                "source_repo_version": repo_a.version,
+                "dest_repo_version": dest_version,
+                "source_repo_name": name_a,
+                "dest_version_provided": False,
+                "content": content_a,
+            },
+            {
+                "source_repo_version": repo_b.version,
+                "dest_repo_version": dest_version,
+                "source_repo_name": name_b,
+                "dest_version_provided": False,
+                "content": content_b,
+            },
+        ],
+        budget=WorkShare(unlimited=True),
+    )
+
+    solver = Solver()
+    solver.load_source_repo(repo_a.version)
+    solver.load_source_repo(repo_b.version)
+    solver.load_target_repo(dest_version)
+    solver.finalize()
+    full = solver.resolve_dependencies({name_a: content_a, name_b: content_b}, focus_installed=True)
+
+    assert lazy[name_a] == full[name_a] == {root_a, dep_a}
+    assert lazy[name_b] == full[name_b] == {root_b, dep_b}
+
+
+def test_entries_falls_back_for_copy_all():
+    with pytest.raises(Fallback, match="copy-all is solved in full"):
+        _entries([{"content": None}])
+
+
+@pytest.mark.django_db
+def test_advisory_only_selection_passes_through():
+    with RepoContentFactory(repo_name="advisory-only") as repo:
+        repo.add_packages(["root"])
+        advisory = repo.add_advisory("ADV-1", package_names=["root"])
+    dest_version = _new_dest_repo()
+    name = _source_name(repo.version)
+    entries = [
+        {
+            "source_repo_version": repo.version,
+            "dest_repo_version": dest_version,
+            "source_repo_name": name,
+            "dest_version_provided": False,
+            "content": Content.objects.filter(pk__in=[advisory]),
+        }
+    ]
+
+    solved = resolve_lazily(entries, budget=WorkShare(unlimited=True))
+
+    assert solved == {name: {advisory}}
+
+
+def test_merge_requirements_unions_duplicate_exact_specs():
+    target = {}
+    _merge_requirements(target, {"cap": frozenset({("0", "1.0", "1")})})
+    _merge_requirements(target, {"cap": frozenset({("0", "2.0", "1")})})
+
+    assert target["cap"] == frozenset({("0", "1.0", "1"), ("0", "2.0", "1")})
+    for version in ("1.0", "2.0"):
+        row = {"name": "cap", "epoch": "0", "version": version, "release": "1", "provides": []}
+        assert _accepts_row(row, target)
+    row = {"name": "cap", "epoch": "0", "version": "3.0", "release": "1", "provides": []}
+    assert not _accepts_row(row, target)
+
+
+@pytest.mark.django_db
+def test_resolve_lazily_converts_a_statement_timeout_to_fallback(monkeypatch):
+    def timeout(*args, **kwargs):
+        raise OperationalError("statement timeout")
+
+    monkeypatch.setattr("pulp_rpm.app.lazy_depsolving._resolve_lazily", timeout)
+
+    with pytest.raises(Fallback, match="statement timed out"):
+        resolve_lazily([], budget=WorkShare(unlimited=True))
+
+
+@pytest.mark.django_db
+def test_resolve_lazily_reraises_other_operational_errors(monkeypatch):
+    def failure(*args, **kwargs):
+        raise OperationalError("connection lost")
+
+    monkeypatch.setattr("pulp_rpm.app.lazy_depsolving._resolve_lazily", failure)
+
+    with pytest.raises(OperationalError, match="connection lost"):
+        resolve_lazily([], budget=WorkShare(unlimited=True))
+
+
+def test_requirements_falls_back_on_an_unparseable_dependency():
+    with pytest.raises(Fallback, match="unparseable dependency"):
+        _requirements({"requires": [["(a and", "", "", "", ""]]})
+
+
+def test_promote_falls_back_on_an_unparseable_dependency():
+    closure = Closure({}, {}, {}, WorkShare(unlimited=True), None, True)
+
+    with pytest.raises(Fallback, match="unparseable dependency"):
+        closure.promote(["(a and"])
+
+
+@pytest.mark.django_db
+def test_range_requirement_keeps_looking_up_every_build():
+    with RepoContentFactory(repo_name="range-build-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["lib", "GE", "0", "1.5", None]]}}
+        )[0]
+        repo.add_package(
+            "lib",
+            {
+                "version": "1.0",
+                "release": "1",
+                "provides": [["lib", "EQ", "0", "1.0", "1"]],
+            },
+        )
+        newest = repo.add_package(
+            "lib",
+            {
+                "version": "2.0",
+                "release": "3",
+                "provides": [["lib", "EQ", "0", "2.0", "3"]],
+            },
+        )
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full == {root, newest}
