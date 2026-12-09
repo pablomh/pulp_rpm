@@ -6,6 +6,7 @@ from unittest import mock
 import pytest
 from django.db import connection
 from django.db.utils import OperationalError
+from django.test.utils import CaptureQueriesContext
 
 from pulpcore.plugin.models import Content
 
@@ -791,6 +792,53 @@ def test_conflicting_packages_ignores_rows_at_the_installed_version():
 
 
 @pytest.mark.django_db
+def test_lazy_follows_a_path_provided_as_a_package_capability():
+    with RepoContentFactory(repo_name="path-provide-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["/bin/tool", "", "", "", ""]]}}
+        )[0]
+        tool = repo.add_packages(
+            ["tool"], metadata={"tool": {"provides": [["/bin/tool", "", "", "", ""]]}}
+        )[0]
+        _fill(repo, "path-provide")
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(repo.version, dest_version, [root])
+
+    assert lazy == full == {root, tool}
+
+
+@pytest.mark.django_db
+def test_scan_paths_skips_already_scanned_paths_without_a_query():
+    closure = Closure({}, {}, {}, WorkShare(unlimited=True), None, True)
+    version = mock.Mock(pk="version-1")
+    closure.scanned_paths[version.pk] = {"/bin/tool"}
+    facts = mock.Mock()
+    facts.path_providers.side_effect = AssertionError("should not query")
+
+    with CaptureQueriesContext(connection) as queries:
+        rows, paths = closure._scan_paths(version, facts, ["/bin/tool"], "repo", True)
+
+    assert (rows, paths) == ([], {})
+    assert len(queries) == 0
+
+
+@pytest.mark.django_db
+def test_lazy_pool_skips_filelists_for_unknown_solvables():
+    with RepoContentFactory(repo_name="pool-orphan-file") as repo:
+        repo.add_packages(["pkg"])
+    name = "{}: version={}".format(repo.version.repository.name, repo.version.number)
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+    pool = LazyPool([name])
+    pool.add(name, facts.units_named(["pkg"]))
+    pool.add(name, [], file_paths={"missing-pk": {"/bin/tool"}})
+
+    pool._build()
+
+    assert pool.solver.mapping.get_solvable("missing-pk", name) is None
+
+
+@pytest.mark.django_db
 def test_range_requirement_keeps_looking_up_every_build():
     with RepoContentFactory(repo_name="range-build-source") as repo:
         root = repo.add_packages(
@@ -1023,3 +1071,87 @@ def test_lazy_matches_full_when_a_dependency_implicitly_obsoletes_an_installed_p
         )
     lazy, full = _compare(repo.version, dest_repo.version, [root])
     assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_follows_a_file_requirement():
+    with RepoContentFactory(repo_name="file-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["/bin/tool", "", "", "", ""]]}}
+        )[0]
+        repo.add_packages(
+            ["tool"],
+            metadata={"tool": {"files": [["file", "/bin/", "tool"]]}},
+        )
+        _fill(repo, "file")
+    source_version = repo.version
+    with RepoContentFactory(repo_name="file-dest") as dest_repo:
+        _fill(dest_repo, "file-dest")
+    dest_version = dest_repo.version
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_path_entry_attached_to_an_owner_already_loaded_by_name():
+    with RepoContentFactory(repo_name="loaded-owner-source") as repo:
+        root = repo.add_packages(
+            ["root"],
+            metadata={"root": {"requires": [["early", "", "", "", ""], ["leaf", "", "", "", ""]]}},
+        )[0]
+        early = repo.add_packages(
+            ["early"], metadata={"early": {"files": [["file", "/path/", "early"]]}}
+        )[0]
+        leaf = repo.add_packages(
+            ["leaf"], metadata={"leaf": {"requires": [["/path/early", "", "", "", ""]]}}
+        )[0]
+        _fill(repo, "loaded-owner")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full == {root, early, leaf}
+
+
+@pytest.mark.django_db
+def test_paths_discovered_in_two_name_waves_scan_each_version_once():
+    with RepoContentFactory(repo_name="deferred-paths-source") as repo:
+        root = repo.add_packages(
+            ["root"], metadata={"root": {"requires": [["a", "", "", "", ""]]}}
+        )[0]
+        a = repo.add_packages(
+            ["a"],
+            metadata={
+                "a": {
+                    "requires": [
+                        ["b", "", "", "", ""],
+                        ["/path/one", "", "", "", ""],
+                    ]
+                }
+            },
+        )[0]
+        b = repo.add_packages(["b"], metadata={"b": {"requires": [["/path/two", "", "", "", ""]]}})[
+            0
+        ]
+        one = repo.add_packages(["one"], metadata={"one": {"files": [["file", "/path/", "one"]]}})[
+            0
+        ]
+        two = repo.add_packages(["two"], metadata={"two": {"files": [["file", "/path/", "two"]]}})[
+            0
+        ]
+        _fill(repo, "deferred-paths")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    with mock.patch.object(
+        VersionFacts,
+        "path_providers",
+        autospec=True,
+        wraps=VersionFacts.path_providers,
+    ) as scans:
+        lazy, full = _compare(source_version, dest_version, [root])
+
+    assert lazy == full == {root, a, b, one, two}
+    source_scans = [call for call in scans.call_args_list if call[0][0].package_count]
+    assert len(source_scans) == 1
