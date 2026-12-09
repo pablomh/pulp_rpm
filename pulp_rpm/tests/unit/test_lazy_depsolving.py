@@ -778,6 +778,19 @@ def test_lazy_promotes_a_displaced_installed_provider():
 
 
 @pytest.mark.django_db
+def test_conflicting_packages_ignores_rows_at_the_installed_version():
+    with RepoContentFactory(repo_name="conflict-same-version") as repo:
+        repo.add_package("foo", {"version": "2.0", "release": "1"})
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+
+    rows = facts.conflicting_packages(
+        [{"name": "foo", "epoch": "0", "version": "2.0", "release": "1"}]
+    )
+
+    assert rows == []
+
+
+@pytest.mark.django_db
 def test_range_requirement_keeps_looking_up_every_build():
     with RepoContentFactory(repo_name="range-build-source") as repo:
         root = repo.add_packages(
@@ -910,3 +923,103 @@ def test_lazy_promotes_a_versioned_requirement_covered_by_an_older_installed_pac
     lazy, full = _compare(source_version, dest_version, [bar])
     assert lazy == full
     assert newer in lazy
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_when_a_selected_package_implicitly_obsoletes_an_installed_one():
+    with RepoContentFactory(repo_name="nonmodular-obsolete-source") as repo:
+        selected = repo.add_package(
+            "foo",
+            {
+                "version": "2",
+                "release": "1",
+                "provides": [["foo", "EQ", "0", "2", "1"]],
+            },
+        )
+    with RepoContentFactory(repo_name="nonmodular-obsolete-dest") as dest_repo:
+        dest_repo.add_package(
+            "foo",
+            {
+                "version": "1",
+                "release": "1",
+                "provides": [["foo", "EQ", "0", "1", "1"]],
+            },
+        )
+        dest_repo.add_package(
+            "bar",
+            {
+                "requires": [["foo", "EQ", "0", "1", "1"]],
+                "provides": [["bar", "", "", "", ""]],
+            },
+        )
+    lazy, full = _compare(repo.version, dest_repo.version, [selected])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_when_a_selected_package_implicitly_obsoletes_a_soname_owner():
+    with RepoContentFactory(repo_name="nonmodular-soname-source") as repo:
+        selected = repo.add_package(
+            "foo",
+            {
+                "version": "2",
+                "release": "1",
+                "provides": [
+                    ["foo", "EQ", "0", "2", "1"],
+                    ["libfoo.so.2()(64bit)", "", "", "", ""],
+                ],
+            },
+        )
+    with RepoContentFactory(repo_name="nonmodular-soname-dest") as dest_repo:
+        dest_repo.add_package(
+            "foo",
+            {
+                "version": "1",
+                "release": "1",
+                "provides": [
+                    ["foo", "EQ", "0", "1", "1"],
+                    ["libfoo.so.1()(64bit)", "", "", "", ""],
+                ],
+            },
+        )
+        dest_repo.add_package(
+            "bar",
+            {
+                "requires": [["libfoo.so.1()(64bit)", "", "", "", ""]],
+                "provides": [["bar", "", "", "", ""]],
+            },
+        )
+    lazy, full = _compare(repo.version, dest_repo.version, [selected])
+    assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_when_a_dependency_implicitly_obsoletes_an_installed_package():
+    with RepoContentFactory(repo_name="nonmodular-dependency-source") as repo:
+        root = repo.add_package("root", {"requires": [["foo", "EQ", "0", "2", "1"]]})
+        repo.add_package(
+            "foo",
+            {
+                "version": "2",
+                "release": "1",
+                "provides": [["foo", "EQ", "0", "2", "1"]],
+            },
+        )
+    with RepoContentFactory(repo_name="nonmodular-dependency-dest") as dest_repo:
+        dest_repo.add_package(
+            "foo",
+            {
+                "version": "1",
+                "release": "1",
+                "provides": [["foo", "EQ", "0", "1", "1"]],
+            },
+        )
+        dest_repo.add_package(
+            "bar",
+            {
+                "requires": [["foo", "EQ", "0", "1", "1"]],
+                "provides": [["bar", "", "", "", ""]],
+            },
+        )
+    lazy, full = _compare(repo.version, dest_repo.version, [root])
+    assert lazy == full

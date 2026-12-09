@@ -269,6 +269,27 @@ class VersionFacts:
         self.budget.set_timeout()
         return _query_dicts(rows_sql, [list(pks)])
 
+    def conflicting_packages(self, rows):
+        candidates = json.dumps(
+            [{k: row[k] for k in ("name", "epoch", "version", "release")} for row in rows]
+        )
+        columns = ", ".join("p.{}".format(field) for field in LAZY_RPM_FIELDS)
+        columns = columns.replace("p.pk", "p.content_ptr_id AS pk", 1)
+        self.budget.set_timeout()
+        return _query_dicts(
+            "WITH candidates AS (SELECT * FROM jsonb_to_recordset(%s::jsonb) AS c (name text, epoch text, version text, release text)), installed AS"
+            " (SELECT p.name, p.provides FROM rpm_package p JOIN candidates c USING (name)"
+            " WHERE p.content_ptr_id IN (SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s) AND (coalesce(p.epoch,''), p.version, p.release) IS DISTINCT FROM (coalesce(c.epoch,''), c.version, c.release)), caps AS (SELECT DISTINCT split_part(e->>0, '(', 1) AS cap"
+            " FROM installed CROSS JOIN LATERAL jsonb_array_elements (coalesce(provides,'[]'::jsonb)) e) SELECT "
+            + columns
+            + " FROM rpm_package p"
+            " WHERE p.content_ptr_id IN (SELECT unnest(content_ids) FROM core_repositoryversion WHERE pulp_id = %s) AND (p.name IN"
+            " (SELECT name FROM installed) OR EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(p.requires,'[]'::jsonb)) r WHERE"
+            " split_part(r->>0, '(', 1) IN (SELECT name FROM installed) OR"
+            " split_part(r->>0, '(', 1) IN (SELECT cap FROM caps)))",
+            [candidates, self.repo_version.pk, self.repo_version.pk],
+        )
+
     def providers(self, capabilities, versions=None):
         capabilities = list(dict.fromkeys(capabilities))
         if not capabilities or not self.package_count:

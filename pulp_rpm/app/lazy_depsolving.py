@@ -105,6 +105,11 @@ class Closure:
         dependencies = sum(len(row["requires"] or ()) + len(row["provides"] or ()) for row in rows)
         work = dependencies * DEPENDENCY_WEIGHT
         self.pool.add(repo_name, rows)
+        if repo_name != COMBINED_TARGET_REPO_NAME:
+            for dest in self.dest_versions:
+                if self.facts[dest.pk].package_count:
+                    conflict_rows = self.facts[dest.pk].conflicting_packages(rows)
+                    self._admit(COMBINED_TARGET_REPO_NAME, conflict_rows, candidate=False)
         if candidate:
             self.budget.check(work)
             self.budget.spent += work
