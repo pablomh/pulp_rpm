@@ -4,7 +4,12 @@ from django.db import connection
 
 from pulpcore.plugin.util import get_domain_pk
 
-from pulp_rpm.app.depsolving import RPM_FIELDS
+from pulp_rpm.app.depsolving import (
+    COMBINED_TARGET_REPO_NAME,
+    RPM_FIELDS,
+    Solver,
+    rpm_to_solvable,
+)
 from pulp_rpm.app.models import Modulemd, ModulemdDefaults, Package
 from pulp_rpm.app.sql_utils import get_content_in_repoversion
 
@@ -262,3 +267,51 @@ class VersionFacts:
         if not names or not self.package_count:
             return []
         return self._matched_rows("name = ANY(%s)", [names], self.budget)
+
+
+class LazyPool:
+    def __init__(self, repo_names):
+        self.repo_names = [n for n in dict.fromkeys(repo_names) if n != COMBINED_TARGET_REPO_NAME]
+        self.repo_names.append(COMBINED_TARGET_REPO_NAME)
+        self._rows = {name: {} for name in self.repo_names}
+        self._dirty = True
+        self._build()
+
+    def _ensure_repo(self, repo_name):
+        repo = self.solver.mapping.get_repo(repo_name)
+        if repo is None:
+            repo = self.solver.mapping.register_repo(
+                repo_name, self.solver._pool.add_repo(repo_name)
+            )
+            self._repodata[repo_name] = repo.add_repodata()
+        return repo
+
+    def _build(self):
+        if not self._dirty:
+            return
+        self.solver, self._repodata = Solver(), {}
+        for repo_name in self.repo_names:
+            self._ensure_repo(repo_name)
+        for repo_name in self.repo_names:
+            repo = self._ensure_repo(repo_name)
+            for row in sorted(self._rows[repo_name].values(), key=lambda row: row["pk"]):
+                solvable = rpm_to_solvable(repo, row)
+                self.solver.mapping.register(row["pk"], solvable, repo_name)
+            self._repodata[repo_name].internalize()
+        self._dirty = False
+
+    def add(self, repo_name, rows=()):
+        before = len(self._rows[repo_name])
+        self._rows[repo_name].update((row["pk"], row) for row in rows)
+        self._dirty = self._dirty or len(self._rows[repo_name]) > before
+
+    def solve(self, selected, focus_installed):
+        self._build()
+        solvables = []
+        for repo_name, pks in selected.items():
+            for pk in pks:
+                solvable = self.solver.mapping.get_solvable(pk, repo_name)
+                if solvable is not None:
+                    solvables.append(solvable)
+        self.solver.finalize()
+        return self.solver._solve(self.solver._install_jobs(solvables), focus_installed)

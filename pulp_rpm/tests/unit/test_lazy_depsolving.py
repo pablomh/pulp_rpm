@@ -10,6 +10,7 @@ from pulp_rpm.app.lazy_facts import (
     FILE_WEIGHT,
     WORK_UNITS_PER_BYTE,
     Fallback,
+    LazyPool,
     VersionFacts,
     WorkShare,
     _evr_matches,
@@ -296,3 +297,38 @@ def test_batched_provider_lookup_merges_matches(monkeypatch):
     rows = facts.providers(["capability", "other-capability"])
 
     assert sorted(row["pk"] for row in rows) == sorted([first, second])
+
+
+@pytest.mark.django_db
+def test_lazy_pool_builds_packages_in_pk_order():
+    with RepoContentFactory(repo_name="pool-order") as repo:
+        repo.add_packages(["b", "a", "c"])
+    name = "{}: version={}".format(repo.version.repository.name, repo.version.number)
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+    rows = facts.units_named(["a", "b", "c"])
+    pool = LazyPool([name])
+    pool.add(name, rows)
+
+    pool._build()
+
+    loaded = [solvable.name for solvable in pool.solver.mapping.get_repo(name).solvables]
+    expected = [row["name"] for row in sorted(rows, key=lambda row: row["pk"])]
+    assert loaded == expected
+
+
+@pytest.mark.django_db
+def test_lazy_pool_solves_the_selected_package():
+    with RepoContentFactory(repo_name="pool-solve") as repo:
+        root, leaf = repo.add_packages(
+            ["root", "leaf"], metadata={"root": {"requires": [["leaf", "", "", "", ""]]}}
+        )
+    name = "{}: version={}".format(repo.version.repository.name, repo.version.number)
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+    rows = facts.units_named(["root", "leaf"])
+    pool = LazyPool([name])
+    pool.add(name, rows)
+
+    solver, problems = pool.solve({name: {root}}, focus_installed=True)
+    solved = pool.solver._result(solver, problems, {})
+
+    assert solved[name] == {root, leaf}
