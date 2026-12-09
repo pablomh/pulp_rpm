@@ -301,6 +301,10 @@ def _resolve_lazily(entries, focus_installed=True, budget=None):
         version.pk: version
         for version in list(source_versions.values()) + list(dest_versions.values())
     }
+    if all(map(any, (selected_modules.values(), selected_packages.values()))) and any(
+        d.number for d in dest_versions.values()
+    ):
+        raise Fallback("mixed module and package selection")  # noqa: E701
     if budget is None:
         budget = WorkShare()
     facts = {version.pk: VersionFacts(version, budget) for version in all_versions.values()}

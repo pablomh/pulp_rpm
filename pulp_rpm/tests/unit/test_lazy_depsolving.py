@@ -1400,3 +1400,24 @@ def test_lazy_matches_full_with_module_defaults():
 
     lazy, full = _compare(source_version, dest_version, [module_pks[0], default_pk])
     assert lazy == full
+
+
+@pytest.mark.django_db
+def test_lazy_falls_back_for_mixed_module_and_package_selection():
+    with RepoContentFactory(repo_name="mixed-source") as repo:
+        package_pk = repo.add_packages(["root"])[0]
+        _, module_pks = repo.add_modulemds(["mod"])
+    with RepoContentFactory(repo_name="mixed-dest") as dest:
+        dest.add_packages(["installed"])
+    entries = [
+        {
+            "source_repo_version": repo.version,
+            "dest_repo_version": dest.version,
+            "source_repo_name": _source_name(repo.version),
+            "dest_version_provided": False,
+            "content": Content.objects.filter(pk__in=[package_pk, module_pks[0]]),
+        }
+    ]
+
+    with pytest.raises(Fallback, match="mixed module and package selection"):
+        resolve_lazily(entries, budget=WorkShare(unlimited=True))
