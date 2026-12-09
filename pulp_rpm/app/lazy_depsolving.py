@@ -122,6 +122,19 @@ class Closure:
             for row in rows:
                 _merge_requirements(self.frontier, _requirements(row))
 
+    def seed_modules(self):
+        for source_name, source in self.source_versions.items():
+            self.pool.add(source_name, self.facts[source.pk].modules(), kind="modules")
+        for dest in self.dest_versions:
+            self.pool.add(COMBINED_TARGET_REPO_NAME, self.facts[dest.pk].modules(), kind="modules")
+        self.pool.solver._pool.createwhatprovides()
+        for source_name, source in self.source_versions.items():
+            self.pool.add(source_name, self.facts[source.pk].module_defaults(), kind="defaults")
+        for dest in self.dest_versions:
+            self.pool.add(
+                COMBINED_TARGET_REPO_NAME, self.facts[dest.pk].module_defaults(), kind="defaults"
+            )
+
     def seed_selection(self, selected_packages, selected_modules):
         if any(selected_modules.values()):
             raise Fallback("module selection is resolved in full")
@@ -268,11 +281,10 @@ def _resolve_lazily(entries, focus_installed=True, budget=None):
     if budget is None:
         budget = WorkShare()
     facts = {version.pk: VersionFacts(version, budget) for version in all_versions.values()}
-    if any(fact.module_count for fact in facts.values()):
-        raise Fallback("module repositories are resolved in full")
     budget.attach(facts.values())
     pool = LazyPool(set(source_versions) | {COMBINED_TARGET_REPO_NAME})
     closure = Closure(source_versions, dest_versions, facts, budget, pool, focus_installed)
+    closure.seed_modules()
     closure.seed_selection(selected_packages, selected_modules)
     while True:
         while closure.wave():

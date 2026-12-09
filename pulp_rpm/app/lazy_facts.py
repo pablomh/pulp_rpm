@@ -13,8 +13,12 @@ from pulp_rpm.app.capabilities import (
 )
 from pulp_rpm.app.depsolving import (
     COMBINED_TARGET_REPO_NAME,
+    MODULE_DEFAULTS_FIELDS,
+    MODULE_FIELDS,
     RPM_FIELDS,
     Solver,
+    module_defaults_unit_to_solvable,
+    module_to_solvable,
     rpm_to_solvable,
 )
 from pulp_rpm.app.models import Modulemd, ModulemdDefaults, Package
@@ -25,7 +29,7 @@ _DEPENDENCY_COUNT_SQL = "coalesce(jsonb_array_length({alias}.requires), 0) + coa
 SCOPED_LOOKUP_MAX_PACKAGES = 5000
 DOMAIN_LOOKUP_MIN_PACKAGES = 10000
 PROVIDER_BATCH_SIZE = 100
-LAZY_RPM_FIELDS = tuple(field for field in RPM_FIELDS if field != "files")
+LAZY_RPM_FIELDS = tuple(field for field in RPM_FIELDS if field != "files") + ("is_modular",)
 WORK_SHARE_LIMIT = 0.1  # measured safe band; catches both kernel losses
 DEPENDENCY_WEIGHT = 0.00000408  # measured full-load cost per requires/provides entry, in seconds
 FILE_WEIGHT = 0.00000233  # measured full-load cost per file entry, in seconds
@@ -361,6 +365,24 @@ class VersionFacts:
         deduplicated = {row["pk"]: row for row in rows}
         return list(deduplicated.values()), matched_paths
 
+    def modules(self):
+        if not self.module_count:
+            return []
+        return list(
+            get_content_in_repoversion(
+                self.repo_version, pulp_type=Modulemd.get_pulp_type(), cast=True
+            ).values(*MODULE_FIELDS)
+        )
+
+    def module_defaults(self):
+        if not self.default_count:
+            return []
+        return list(
+            get_content_in_repoversion(
+                self.repo_version, pulp_type=ModulemdDefaults.get_pulp_type(), cast=True
+            ).values(*MODULE_DEFAULTS_FIELDS)
+        )
+
     def units_named(self, names):
         names = list(dict.fromkeys(names))
         if not names or not self.package_count:
@@ -372,7 +394,9 @@ class LazyPool:
     def __init__(self, repo_names):
         self.repo_names = [n for n in dict.fromkeys(repo_names) if n != COMBINED_TARGET_REPO_NAME]
         self.repo_names.append(COMBINED_TARGET_REPO_NAME)
-        self._rows = {name: {} for name in self.repo_names}
+        self._rows = {
+            name: {"packages": {}, "modules": {}, "defaults": {}} for name in self.repo_names
+        }
         self._files = {name: {} for name in self.repo_names}
         self._dirty = True
         self._build()
@@ -393,9 +417,20 @@ class LazyPool:
         for repo_name in self.repo_names:
             self._ensure_repo(repo_name)
         for repo_name in self.repo_names:
+            bucket = self._rows[repo_name]
             repo = self._ensure_repo(repo_name)
-            for row in sorted(self._rows[repo_name].values(), key=lambda row: row["pk"]):
+            packages = sorted(
+                bucket["packages"].values(), key=lambda row: (row["is_modular"], row["pk"])
+            )
+            for row in packages:
                 solvable = rpm_to_solvable(repo, row)
+                self.solver.mapping.register(row["pk"], solvable, repo_name)
+            for row in sorted(bucket["modules"].values(), key=lambda row: row["pk"]):
+                solvable = module_to_solvable(repo, row)
+                self.solver.mapping.register(row["pk"], solvable, repo_name)
+            self.solver._create_whatprovides()
+            for row in sorted(bucket["defaults"].values(), key=lambda row: row["pk"]):
+                solvable = module_defaults_unit_to_solvable(repo, row)
                 self.solver.mapping.register(row["pk"], solvable, repo_name)
             for pk, paths in self._files[repo_name].items():
                 solvable = self.solver.mapping.get_solvable(pk, repo_name)
@@ -414,10 +449,11 @@ class LazyPool:
             self._repodata[repo_name].internalize()
         self._dirty = False
 
-    def add(self, repo_name, rows=(), file_paths=None):
-        before = len(self._rows[repo_name])
-        self._rows[repo_name].update((row["pk"], row) for row in rows)
-        self._dirty = self._dirty or len(self._rows[repo_name]) > before or bool(file_paths)
+    def add(self, repo_name, rows=(), file_paths=None, kind="packages"):
+        bucket = self._rows[repo_name][kind]
+        before = len(bucket)
+        bucket.update((row["pk"], row) for row in rows)
+        self._dirty = self._dirty or len(bucket) > before or bool(file_paths)
         for pk, paths in (file_paths or {}).items():
             self._files[repo_name].setdefault(pk, set()).update(paths)
 

@@ -1155,3 +1155,33 @@ def test_paths_discovered_in_two_name_waves_scan_each_version_once():
     assert lazy == full == {root, a, b, one, two}
     source_scans = [call for call in scans.call_args_list if call[0][0].package_count]
     assert len(source_scans) == 1
+
+
+@pytest.mark.django_db
+def test_lazy_pool_contains_modules_and_defaults():
+    with RepoContentFactory(repo_name="pool-modules") as repo:
+        _, module_pks = repo.add_modulemds(["mod"])
+        default_pk = repo.add_modulemd_defaults("mod", "stream0")
+    name = "{}: version={}".format(repo.version.repository.name, repo.version.number)
+    facts = VersionFacts(repo.version, WorkShare(unlimited=True))
+    pool = LazyPool([name])
+    pool.add(name, facts.modules(), kind="modules")
+    pool.add(name, facts.module_defaults(), kind="defaults")
+
+    pool._build()
+
+    assert pool.solver.mapping.get_solvable(module_pks[0], name) is not None
+    assert pool.solver.mapping.get_solvable(default_pk, name) is not None
+
+
+@pytest.mark.django_db
+def test_lazy_matches_full_for_modular_versions():
+    with RepoContentFactory(repo_name="module-source") as repo:
+        root = repo.add_packages(["root"])[0]
+        repo.add_modulemds(["testmodule"])
+        _fill(repo, "module")
+    source_version = repo.version
+    dest_version = _new_dest_repo()
+
+    lazy, full = _compare(source_version, dest_version, [root])
+    assert lazy == full
